@@ -24,6 +24,7 @@ export const ADAPTERS: Record<string, ProviderAdapter> = {
   'codex-plan': { plan: plans.codexPlan },
   'kimi-code-plan': { plan: plans.kimiCodePlan },
   'opencode-go': { plan: plans.openCodeGoPlan },
+  'copilot-plan': { plan: plans.copilotPlan },
   newapi: { balance: relayBalance, usage: relayUsage },
   'custom-http': { custom: customQuota },
 }

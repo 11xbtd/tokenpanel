@@ -1,13 +1,13 @@
 {
   "name": "token-panel",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "description": "AI Token 用量与余额/套餐额度看板（uTools 插件 + 浏览器版）",
   "license": "MIT",
   "author": "TokenPanel contributors",
   "scripts": {
-    "dev": "concurrently -k -n api,web -c cyan,magenta \"npm:dev:server\" \"npm:dev:web\"",
+    "dev": "node scripts/dev.mjs",
     "dev:server": "node scripts/dev-server.mjs",
     "dev:web": "vite",
     "build": "npm run build:prices && npm run build:brands && vite build && node scripts/build-node.mjs",
@@ -15,11 +15,13 @@
     "build:brands": "node scripts/build-brands.mjs",
     "typecheck": "tsc --noEmit",
     "serve": "node dist/server/server.mjs",
+    "headless": "node dist/server/server.mjs --headless",
     "start": "node scripts/start.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "demo": "node scripts/serve-demo.mjs --fresh",
-    "pack:utools": "node scripts/pack-utools.mjs"
+    "pack:utools": "node scripts/pack-utools.mjs",
+    "pack:release": "node scripts/pack-release.mjs"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.5",

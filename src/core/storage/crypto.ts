@@ -5,19 +5,47 @@ import path from 'node:path'
 const KEY_FILE = 'secret.key'
 const VERSION = 'v1'
 
+function decodeKey(raw: string): Buffer | undefined {
+  const text = raw.trim()
+  if (!/^[A-Za-z0-9+/]{43}=$/.test(text) && !/^[A-Za-z0-9+/]{44}$/.test(text)) return undefined
+  const key = Buffer.from(text, 'base64')
+  return key.length === 32 ? key : undefined
+}
+
+/**
+ * 只有文件明确不存在（ENOENT）时才生成新密钥。
+ * 文件存在但读失败/内容损坏时绝不覆盖：否则旧密文会永久失去唯一解密密钥。
+ * 恢复方式：从备份找回 secret.key，或由用户确认后手动移走损坏文件再启动（旧凭证需重填）。
+ */
 export async function loadOrCreateKey(dataDir: string): Promise<Buffer> {
   const file = path.join(dataDir, KEY_FILE)
+  let raw: string
   try {
-    const raw = (await fs.readFile(file, 'utf8')).trim()
-    const key = Buffer.from(raw, 'base64')
-    if (key.length === 32) return key
-  } catch {
-    // 首次运行或密钥损坏时重新生成
+    raw = await fs.readFile(file, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw new Error(`无法读取密钥文件 ${file}：${(error as Error).message}（已保留原文件，未重新生成密钥）`)
+    }
+    const key = randomBytes(32)
+    await fs.mkdir(dataDir, { recursive: true })
+    try {
+      await fs.writeFile(file, key.toString('base64'), { mode: 0o600, flag: 'wx' })
+    } catch (writeError) {
+      if ((writeError as NodeJS.ErrnoException).code === 'EEXIST') {
+        return loadOrCreateKey(dataDir)
+      }
+      throw writeError
+    }
+    return key
   }
-  const key = randomBytes(32)
-  await fs.mkdir(dataDir, { recursive: true })
-  await fs.writeFile(file, key.toString('base64'), { mode: 0o600 })
-  return key
+
+  const key = decodeKey(raw)
+  if (key) return key
+  const backup = `${file}.corrupt-${Date.now()}.bak`
+  await fs.writeFile(backup, raw, { mode: 0o600 }).catch(() => undefined)
+  throw new Error(
+    `密钥文件 ${file} 内容无效，已停止启动并保留原文件${raw.trim() ? `（备份副本：${backup}）` : ''}。请勿直接删除，以免加密凭证永久无法恢复。`,
+  )
 }
 
 export function encryptJson(key: Buffer, value: unknown): string {

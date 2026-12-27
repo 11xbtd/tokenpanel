@@ -18,10 +18,14 @@ export interface LogRecord {
   outputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
+  cacheWrite1hTokens?: number
   reasoningTokens: number
   ttftMs?: number
   durationMs?: number
   tokensPerSecond?: number
+  sessionId?: string
+  project?: string
+  requestId?: string
   meta?: Record<string, string | number>
 }
 
@@ -46,7 +50,8 @@ export interface LogSourceAdapter {
   description: string
   capabilities: LogAdapterCapabilities
   detect(): Promise<LogDetectResult>
-  listFiles(): Promise<LogFileStat[]>
+  /** extraRoots 为设置里追加的扫描根目录（结构与该来源默认根目录一致）。 */
+  listFiles(extraRoots?: string[]): Promise<LogFileStat[]>
   parseFile(file: LogFileStat): Promise<LogRecord[]>
   /** 重建或归属规则变化后清掉适配器内部缓存（如 DSH 的增量解析位置）。 */
   reset?(): void

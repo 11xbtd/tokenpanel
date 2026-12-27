@@ -124,7 +124,7 @@ describe('刷新编排', () => {
     expect(skipped.results).toHaveLength(0)
   })
 
-  it('告警不落库：每次进来按当前状态现算', async () => {
+  it('告警横幅每次按当前状态现算，同时冷却与活跃状态持久化到磁盘', async () => {
     await app.saveAccount({
       providerId: 'deepseek',
       label: 'DeepSeek',
@@ -134,28 +134,48 @@ describe('刷新编排', () => {
     const first = await app.refreshAll(true)
     expect(first.alerts.filter((alert) => alert.type === 'auth_error')).toHaveLength(1)
 
-    // 磁盘上没有告警文件：告警只在内存里现算现用。
     const files = await fs.readdir(dir)
-    expect(files.some((file) => file.startsWith('alerts'))).toBe(false)
+    expect(files).toContain('alerts-state.json')
+    const raw = JSON.parse(await fs.readFile(path.join(dir, 'alerts-state.json'), 'utf8'))
+    expect(raw.active['auth_error:' + first.alerts[0]!.accountId]).toBeDefined()
 
-    // 再次进入面板（bootstrap）依然能算出当前告警。
+    // 再次进入面板（bootstrap）依然能按当前状态现算出未恢复的告警。
     const bootstrap = await app.getBootstrap()
     expect(bootstrap.alerts.some((alert) => alert.type === 'auth_error')).toBe(true)
     const current = await app.currentAlerts()
     expect(current.some((alert) => alert.type === 'auth_error')).toBe(true)
   })
 
-  it('告警只在本次进程内去重，重启后仍会重新提示', async () => {
-    await app.saveAccount({
+  it('横幅告警跨重启仍可见，且 Webhook 冷却跨重启持久不重发', async () => {
+    let webhookPosts = 0
+    const countingFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('hook.example.com')) {
+        webhookPosts++
+        return new Response('{}', { status: 200 })
+      }
+      return fakeFetch()(input, init)
+    }) as typeof fetch
+
+    const localApp = await TokenPanelApp.create({ dataDir: dir, mode: 'browser', version: 'test', fetchImpl: countingFetch })
+    await localApp.saveAccount({
       providerId: 'deepseek',
       label: 'DeepSeek',
       auth: { apiKey: 'bad' },
       options: { thresholds: { balanceBelow: 10 } },
     })
-    await app.refreshAll(true)
-    const reopened = await TokenPanelApp.create({ dataDir: dir, mode: 'browser', version: 'test', fetchImpl: fakeFetch() })
+    await localApp.updateSettings({
+      webhooks: [{ id: 'w1', type: 'generic', url: 'https://hook.example.com/push', enabled: true }],
+      alerts: { ...(await localApp.getBootstrap()).settings.alerts, cooldownHours: 2, enabled: true },
+    })
+    await localApp.refreshAll(true)
+    expect(webhookPosts).toBe(1)
+
+    const reopened = await TokenPanelApp.create({ dataDir: dir, mode: 'browser', version: 'test', fetchImpl: countingFetch })
     const alerts = await reopened.currentAlerts()
     expect(alerts.some((alert) => alert.type === 'auth_error')).toBe(true)
+    await reopened.refreshAll(true)
+    expect(webhookPosts).toBe(1)
   })
 
   it('账户编辑留空密钥不会破坏后续刷新', async () => {

@@ -5,6 +5,7 @@ import { useDark } from '../lib/theme'
 import { axisColors, Chart } from '../components/Chart'
 import { RANGE_OPTIONS, rangeLabelOf } from '../components/ConsumeBlocks'
 import { EmptyState, Segmented, Section, Stat, StatRow } from '../components/Common'
+import { InsightsBlocks } from '../components/InsightsBlocks'
 import { chartColors, formatMoney, formatPct, formatTokens, shortDate } from '../lib/format'
 import { providerInkColor } from '../lib/provider-brand'
 
@@ -245,6 +246,9 @@ export function UsagePage() {
           </div>
         </>
       )}
+      </div>
+      <div className="space-y-4 px-3 pb-3 md:px-6 md:pb-6">
+        <InsightsBlocks days={days} />
       </div>
     </div>
   )

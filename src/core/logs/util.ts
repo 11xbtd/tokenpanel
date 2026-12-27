@@ -95,6 +95,78 @@ export async function listDirs(root: string): Promise<string[]> {
   }
 }
 
+/**
+ * 追加扫描根目录规范化：用户既可以填 Claude 的 `~/.claude` 根目录，
+ * 也可以直接填 `.../projects` 子目录；返回去重后的实际子目录列表。
+ */
+export async function expandExtraRoots(extraRoots: string[] | undefined, subDir: string): Promise<string[]> {
+  if (!extraRoots || extraRoots.length === 0) return []
+  const out = new Set<string>()
+  for (const raw of extraRoots) {
+    const root = raw.trim()
+    if (!root) continue
+    const direct = path.basename(path.resolve(root)).toLowerCase() === subDir.toLowerCase()
+    const candidate = direct ? path.resolve(root) : path.join(path.resolve(root), subDir)
+    if (await exists(candidate)) out.add(candidate)
+    else if (await exists(path.resolve(root))) out.add(path.resolve(root))
+  }
+  return [...out]
+}
+
+export function projectBasename(value?: string): string | undefined {
+  if (!value) return undefined
+  const clean = value.replace(/[\\/]+$/, '')
+  const base = path.basename(clean) || path.win32.basename(clean)
+  return base ? base.slice(0, 80) : undefined
+}
+
+/** 从 JSONL 文件向上找最近的 settings.json 读取 ANTHROPIC_BASE_URL（缓存结果，避免每行读盘）。 */
+const baseUrlCache = new Map<string, { mtimeMs: number; value?: string }>()
+export async function readAncestorClaudeBaseUrl(filePath: string): Promise<string | undefined> {
+  let dir = path.dirname(filePath)
+  for (let i = 0; i < 8; i += 1) {
+    const settingsFile = path.join(dir, 'settings.json')
+    const stat = await statFile(settingsFile)
+    if (stat) {
+      const cached = baseUrlCache.get(settingsFile)
+      if (cached && cached.mtimeMs === stat.mtimeMs) return cached.value
+      const data = await readJsonFile<Record<string, any>>(settingsFile)
+      const value = typeof data?.env?.ANTHROPIC_BASE_URL === 'string' ? data.env.ANTHROPIC_BASE_URL.trim() : undefined
+      baseUrlCache.set(settingsFile, { mtimeMs: stat.mtimeMs, value })
+      return value
+    }
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return undefined
+}
+
+const tomlBaseUrlCache = new Map<string, { mtimeMs: number; value?: string }>()
+export async function readAncestorCodexBaseUrl(filePath: string): Promise<string | undefined> {
+  let dir = path.dirname(filePath)
+  for (let i = 0; i < 8; i += 1) {
+    const configFile = path.join(dir, 'config.toml')
+    const stat = await statFile(configFile)
+    if (stat) {
+      const cached = tomlBaseUrlCache.get(configFile)
+      if (cached && cached.mtimeMs === stat.mtimeMs) return cached.value
+      try {
+        const raw = await fs.readFile(configFile, 'utf8')
+        const value = /^\s*base_url\s*=\s*["']([^"']+)["']/m.exec(raw)?.[1]?.trim()
+        tomlBaseUrlCache.set(configFile, { mtimeMs: stat.mtimeMs, value })
+        return value
+      } catch {
+        return undefined
+      }
+    }
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return undefined
+}
+
 export async function listFiles(root: string, predicate: (name: string) => boolean, depth = 4): Promise<string[]> {
   const found: string[] = []
   const walk = async (dir: string, remaining: number) => {

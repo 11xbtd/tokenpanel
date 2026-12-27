@@ -110,9 +110,46 @@ export function App() {
   const mountedRef = useRef(true)
   useEffect(() => () => { mountedRef.current = false }, [])
 
+  const autoBusyRef = useRef(false)
+  const lastAutoAtRef = useRef(0)
+  const ttlMsRef = useRef(30 * 60_000)
+  ttlMsRef.current = Math.max(1, bootstrap?.settings.refreshTtlMin ?? 30) * 60_000
+
+  // 打开面板后的持续自动刷新：每 30s 检查一次 TTL，或从后台切回可见时补刷；失败不弹 toast 避免打扰。
+  useEffect(() => {
+    if (!bootstrap) return
+    const tick = async () => {
+      if (autoBusyRef.current || document.visibilityState === 'hidden') return
+      if (Date.now() - lastAutoAtRef.current < ttlMsRef.current) return
+      autoBusyRef.current = true
+      lastAutoAtRef.current = Date.now()
+      try {
+        const result = await services.refreshAll(false)
+        if (!mountedRef.current) return
+        if (result.results.length > 0 || (result.logImport?.imported ?? 0) > 0 || (result.logImport?.updated ?? 0) > 0) {
+          await load(true)
+        }
+      } catch {
+        // 静默失败：下一轮再试
+      } finally {
+        autoBusyRef.current = false
+      }
+    }
+    const timer = setInterval(() => void tick(), 30_000)
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void tick()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [Boolean(bootstrap), load])
+
   useEffect(() => {
     if (!bootstrap || autoRan.current) return
     autoRan.current = true
+    lastAutoAtRef.current = Date.now()
     void (async () => {
       setRefreshing(true)
       try {
@@ -163,7 +200,7 @@ export function App() {
   const theme = bootstrap?.settings.theme ?? 'system'
   const dark = useResolvedDark(theme)
 
-  // 告警不落库：每次进来按当前状态现算，有就提示一次，用户手动关掉。
+  // 告警横幅：每次进来按当前状态现算，本次会话内同一 dedupeKey 只弹一次；Webhook 冷却与恢复由后端持久化。
   const alertedRef = useRef(new Set<string>())
   useEffect(() => {
     if (!bootstrap) return
@@ -384,6 +421,7 @@ export function App() {
           open={modal.open}
           account={modal.account}
           providers={bootstrap.providers}
+          existingProviderIds={bootstrap.accounts.map((item) => item.providerId)}
           onClose={() => setModal({ open: false })}
           onSaved={handleSaved}
         />

@@ -265,14 +265,15 @@ body {
   .meter-fill[data-tone='danger'] {
     background: var(--meter-danger);
   }
-  /* 品牌色集中在卡头与识别线，正文使用中性底，避免和额度状态色互相干扰。 */
+  /* 保留厂商识别色（顶部色条与卡头淡品牌渐变），布局保持扁平克制、hover 不上浮。 */
   .account-card {
     position: relative;
     overflow: hidden;
     min-width: 0;
     border-color: var(--border);
     background: var(--surface);
-    transition: box-shadow 0.18s ease, border-color 0.18s ease, transform 0.18s ease, opacity 0.12s ease;
+    box-shadow: 0 1px 2px rgb(38 56 88 / 4%);
+    transition: box-shadow 0.18s ease, border-color 0.18s ease, opacity 0.12s ease;
   }
   .account-card::before {
     content: '';
@@ -288,9 +289,8 @@ body {
     background: linear-gradient(110deg, color-mix(in srgb, var(--brand) 7%, var(--surface)), var(--surface));
   }
   .account-card:hover {
-    border-color: color-mix(in srgb, var(--brand) 55%, var(--border));
-    box-shadow: var(--shadow-lift);
-    transform: translateY(-2px);
+    border-color: color-mix(in srgb, var(--brand, var(--accent)) 50%, var(--border));
+    box-shadow: 0 4px 14px -8px rgb(38 56 88 / 18%);
   }
   .account-card:focus-within {
     border-color: color-mix(in srgb, var(--brand, var(--accent)) 55%, var(--border));
@@ -354,9 +354,7 @@ body {
     transition: color 0.15s;
   }
   .account-name:hover:not(:disabled) {
-    color: var(--text);
-    text-decoration: underline;
-    text-underline-offset: 3px;
+    color: var(--accent-strong);
   }
   .card-actions .btn:hover:not(:disabled) {
     color: var(--brand-ink);
@@ -369,6 +367,9 @@ body {
   }
   .card-metrics {
     background: var(--surface);
+  }
+  .card-summary {
+    border-color: var(--border);
   }
   .card-footer {
     background: var(--surface-2);
@@ -611,103 +612,132 @@ body {
 
 @layer components {
   .quota-timeline {
-    --timeline-name-width: 170px;
-    --timeline-left-width: 46px;
-    --timeline-time-width: 104px;
+    --tl-cols: minmax(160px, 210px) minmax(80px, 1fr) 124px 14px;
   }
   .quota-timeline-body { padding: 0; }
-  .quota-timeline-meta {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 7px 14px;
-    font-size: 10.5px;
-    color: var(--text-muted);
-  }
-  .quota-timeline-legend {
-    display: inline-flex;
-    flex-shrink: 0;
-    align-items: center;
-    gap: 9px;
-    font-size: 9.5px;
-    color: var(--text-faint);
-  }
-  .quota-timeline-legend > span { display: inline-flex; align-items: center; gap: 3px; }
   .quota-timeline-ruler {
     display: grid;
-    grid-template-columns: var(--timeline-name-width) var(--timeline-left-width) minmax(60px, 1fr) var(--timeline-time-width) 12px;
+    grid-template-columns: var(--tl-cols);
     align-items: center;
-    gap: 10px;
-    padding: 0 calc(10px + 24px + 6px) 1px 14px;
-    font-size: 9px;
+    gap: 14px;
+    padding: 8px 14px 4px;
+    font-size: 10px;
     color: var(--text-faint);
   }
-  .quota-ruler-scale { position: relative; height: 10px; }
-  .quota-ruler-scale > span { position: absolute; white-space: nowrap; transform: translateX(-50%); }
+  .quota-ruler-when { text-align: right; }
+  .quota-ruler-scale { position: relative; height: 12px; }
+  .quota-ruler-scale > span { position: absolute; white-space: nowrap; transform: translateX(-50%); font-variant-numeric: tabular-nums; }
   .quota-ruler-scale > span:first-child { transform: none; }
   .quota-ruler-scale > span:last-child { transform: translateX(-100%); }
-  .quota-timeline-list { list-style: none; margin: 0; padding: 0 0 2px; }
-  .quota-timeline-list > li + li { border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent); }
-  .quota-timeline-row { display: flex; align-items: center; gap: 6px; padding: 0 10px 0 14px; }
-  .quota-timeline-row:hover { background: var(--surface-2); }
+  .quota-timeline-list { list-style: none; margin: 0; padding: 0; }
+  .quota-timeline-list > li + li { border-top: 1px solid color-mix(in srgb, var(--border) 55%, transparent); }
+  .quota-timeline-row { display: flex; align-items: center; padding-right: 12px; transition: background 0.15s ease; }
+  .quota-timeline-row:hover { background: color-mix(in srgb, var(--surface-2) 70%, transparent); }
   .quota-timeline-main {
     display: grid;
-    grid-template-columns: var(--timeline-name-width) var(--timeline-left-width) minmax(60px, 1fr) var(--timeline-time-width) 12px;
+    grid-template-columns: var(--tl-cols);
     flex: 1;
     min-width: 0;
     align-items: center;
-    gap: 10px;
-    padding: 5px 0;
+    gap: 14px;
+    padding: 10px 0 10px 16px;
     border: 0;
     background: transparent;
     text-align: left;
     cursor: pointer;
   }
-  .quota-timeline-identity { display: flex; align-items: center; min-width: 0; gap: 6px; }
-  .quota-timeline-left { text-align: right; white-space: nowrap; font-size: 11px; }
+  .quota-timeline-identity { display: flex; align-items: center; min-width: 0; gap: 8px; }
   .quota-timeline-stale {
     flex-shrink: 0;
     border-radius: 4px;
-    padding: 0 3px;
+    padding: 1px 4px;
     background: var(--bg-subtle);
     color: var(--text-faint);
-    font-size: 9px;
+    font-size: 10px;
   }
-  .quota-time-lane { position: relative; display: block; height: 14px; min-width: 0; }
-  .quota-time-grid { position: absolute; top: -4px; bottom: -4px; width: 1px; background: var(--border); opacity: 0.35; }
-  .quota-time-track, .quota-time-line { position: absolute; left: 0; top: 50%; height: 3px; transform: translateY(-50%); border-radius: 999px; }
-  .quota-time-track { width: 100%; background: var(--border); opacity: 0.6; }
-  .quota-time-line { background: var(--quota-brand); opacity: 0.5; }
-  .quota-reset-marker { position: absolute; top: 50%; width: 8px; height: 8px; transform: translate(-50%, -50%); border: 2px solid var(--surface); border-radius: 50%; background: var(--quota-brand); box-shadow: 0 0 0 1px var(--quota-brand); }
-  .quota-reset-marker[data-expired='true'] { background: var(--warn); box-shadow: 0 0 0 1px var(--warn); }
-  .quota-depletion-marker { position: absolute; top: 50%; width: 7px; height: 7px; transform: translate(-50%, -50%) rotate(45deg); border: 1.5px solid var(--warn); background: var(--surface); }
-  .quota-timeline-when { min-width: 0; text-align: right; white-space: nowrap; font-size: 11px; }
-  .quota-row-chevron { color: var(--text-faint); transition: transform 0.15s ease; }
-  .quota-row-refresh { width: 24px; height: 24px; padding: 0; flex-shrink: 0; }
-  .quota-window-detail { margin: 0 14px 8px 38px; padding: 7px 10px; border-radius: 6px; background: var(--surface-2); font-size: 10.5px; }
-  .quota-timeline-empty { padding: 14px; text-align: center; font-size: 11px; color: var(--text-muted); }
-  .quota-timeline-more { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 6px 14px 7px; border-top: 1px solid var(--border); font-size: 10px; color: var(--text-faint); }
-  .quota-legend-reset { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
-  .quota-legend-depletion { width: 6px; height: 6px; transform: rotate(45deg); border: 1px solid var(--warn); background: var(--surface); }
+  .quota-time-lane { position: relative; display: block; height: 22px; min-width: 0; }
+  .quota-time-grid { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--border); opacity: 0.45; }
+  .quota-time-grid:first-child { opacity: 0.9; }
+  .quota-time-track, .quota-time-line { position: absolute; left: 0; top: 50%; height: 4px; transform: translateY(-50%); border-radius: 999px; }
+  .quota-time-track { width: 100%; background: color-mix(in srgb, var(--text-faint) 14%, transparent); }
+  .quota-time-line { background: color-mix(in srgb, var(--quota-brand) 38%, transparent); }
+  .quota-shortfall-band {
+    position: absolute;
+    top: 50%;
+    height: 4px;
+    transform: translateY(-50%);
+    border-radius: 0 999px 999px 0;
+    background: color-mix(in srgb, var(--warn) 38%, transparent);
+  }
+  .quota-reset-marker {
+    position: absolute;
+    top: 50%;
+    width: 11px;
+    height: 11px;
+    transform: translate(-50%, -50%);
+    border: 2px solid var(--quota-brand);
+    border-radius: 50%;
+    background: var(--surface);
+    transition: transform 0.15s ease;
+  }
+  .quota-timeline-row:hover .quota-reset-marker { transform: translate(-50%, -50%) scale(1.18); }
+  .quota-reset-marker[data-expired='true'] { border-color: var(--warn); background: var(--warn); }
+  .quota-reset-marker[data-gated='true'] { border-style: dashed; }
+  .quota-depletion-marker {
+    position: absolute;
+    top: 50%;
+    width: 7px;
+    height: 7px;
+    transform: translate(-50%, -50%) rotate(45deg);
+    border-radius: 1px;
+    background: var(--warn);
+    box-shadow: 0 0 0 2px var(--surface);
+  }
+  .quota-timeline-when { min-width: 0; text-align: right; white-space: nowrap; }
+  .quota-row-chevron { color: var(--text-faint); transition: transform 0.15s ease; justify-self: center; }
+  .quota-row-refresh {
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    margin-left: 4px;
+    flex-shrink: 0;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+  }
+  .quota-timeline-row:hover .quota-row-refresh,
+  .quota-row-refresh:focus-visible { opacity: 1; }
+  .quota-window-detail { margin: 0 16px 10px 48px; padding: 8px 0 2px; font-size: 11px; border-top: 1px dashed color-mix(in srgb, var(--border) 80%, transparent); }
+  .quota-timeline-empty { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; padding: 18px 14px; text-align: center; font-size: 12px; color: var(--text-muted); }
+  .quota-timeline-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 14px;
+    border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+    font-size: 11px;
+    color: var(--text-faint);
+  }
+  .quota-timeline-footer:has(> .quota-timeline-footer-left:empty):not(:has(> div)) { display: none; }
+  .quota-timeline-footer-left { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  .quota-timeline-legend { display: inline-flex; align-items: center; gap: 12px; font-size: 11px; color: var(--text-faint); }
+  .quota-timeline-legend > span { display: inline-flex; align-items: center; gap: 5px; }
+  .quota-legend-depletion { width: 6px; height: 6px; transform: rotate(45deg); border-radius: 1px; background: var(--warn); }
+  .quota-legend-gap { width: 12px; height: 4px; border-radius: 2px; background: color-mix(in srgb, var(--warn) 38%, transparent); }
   @media (max-width: 900px) {
-    .quota-timeline { --timeline-name-width: 132px; --timeline-time-width: 96px; }
+    .quota-timeline { --tl-cols: minmax(130px, 170px) minmax(60px, 1fr) 108px 14px; }
   }
   @media (max-width: 640px) {
-    .quota-timeline-legend { display: none; }
-    /* 小屏把倒计时让给账户名，重置时刻仍然保留 */
-    .quota-when-count { display: none; }
-    .quota-timeline-meta { flex-wrap: wrap; gap: 4px; padding: 6px 12px; }
     .quota-timeline-ruler { display: none; }
-    .quota-timeline-main { grid-template-columns: minmax(0, 1fr) auto auto 12px; grid-template-rows: auto auto; row-gap: 3px; column-gap: 8px; padding: 6px 0; }
+    .quota-timeline-main { grid-template-columns: minmax(0, 1fr) auto 14px; row-gap: 8px; column-gap: 10px; padding: 10px 0 10px 12px; }
     .quota-timeline-identity { grid-column: 1; grid-row: 1; }
-    .quota-timeline-left { grid-column: 2; grid-row: 1; }
-    .quota-timeline-when { grid-column: 3; grid-row: 1; }
-    .quota-row-chevron { grid-column: 4; grid-row: 1; }
-    .quota-time-lane { grid-column: 1 / -1; grid-row: 2; height: 10px; margin: 0 2px; }
-    .quota-time-grid { top: 0; bottom: 0; }
-    .quota-timeline-row { gap: 4px; padding: 0 8px 0 12px; }
-    .quota-window-detail { margin-left: 12px; margin-right: 12px; }
+    .quota-timeline-when { grid-column: 2; grid-row: 1; }
+    .quota-row-chevron { grid-column: 3; grid-row: 1; }
+    .quota-time-lane { grid-column: 1 / -1; grid-row: 2; height: 14px; }
+    .quota-timeline-row { padding-right: 8px; }
+    .quota-row-refresh { opacity: 0.6; }
+    .quota-window-detail { margin: 0 12px 10px; }
   }
 }
 

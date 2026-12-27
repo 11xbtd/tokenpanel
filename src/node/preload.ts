@@ -41,7 +41,7 @@ function getApp(): Promise<TokenPanelApp> {
     appPromise = (async () => {
       const dir = dataDir()
       await migrateLegacyData(dir, legacyDirs())
-      return TokenPanelApp.create({
+      const app = await TokenPanelApp.create({
         dataDir: dir,
         mode: 'utools',
         version: VERSION,
@@ -54,6 +54,8 @@ function getApp(): Promise<TokenPanelApp> {
           }
         },
       })
+      if (process.env.TOKENPANEL_BACKGROUND_REFRESH !== '0') app.startScheduler()
+      return app
     })()
     appPromise.catch(() => {
       appPromise = undefined
@@ -64,6 +66,7 @@ function getApp(): Promise<TokenPanelApp> {
 
 const services: PanelServices = {
   getBootstrap: async () => (await getApp()).getBootstrap(),
+  getLocalSubscriptions: async () => (await getApp()).getLocalSubscriptions(),
   saveAccount: async (input) => (await getApp()).saveAccount(input),
   deleteAccount: async (id, purge) => (await getApp()).deleteAccount(id, purge),
   updateSettings: async (patch) => (await getApp()).updateSettings(patch),
@@ -77,6 +80,12 @@ const services: PanelServices = {
   getRankings: async (force, cachedOnly) => (await getApp()).getRankings(force, cachedOnly),
   configureRankings: async (input) => (await getApp()).configureRankings(input),
   getRecords: async (query) => (await getApp()).getRecords(query),
+  getSessionInsights: async (query) => (await getApp()).getSessionInsights(query),
+  comparePeriods: async (query) => (await getApp()).comparePeriods(query),
+  getSessionTurns: async (query) => (await getApp()).getSessionTurns(query),
+  setLimitHit: async (accountId, input) => (await getApp()).setLimitHit(accountId, input),
+  getProviderStatuses: async (force) => (await getApp()).getProviderStatuses(force),
+  getDeviceSync: async (publish) => (await getApp()).getDeviceSync(publish),
   addLedger: async (entry) => (await getApp()).addLedger(entry),
   listLedger: async (accountId) => (await getApp()).listLedger(accountId),
   importUsageCsv: async (text, defaultAccountId) => (await getApp()).importUsageCsv(text, defaultAccountId),

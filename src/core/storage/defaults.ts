@@ -2,7 +2,7 @@ import type { AccountOptions, QuotaSnapshot, Settings } from '../types'
 import { DEFAULT_QUOTA_COLORS } from '../util/quota'
 
 export const SCHEMA_VERSION = 1
-export const VERSION = '1.1.2'
+export const VERSION = '1.2.0'
 
 export interface StoredAccount {
   id: string
@@ -50,7 +50,12 @@ export const DEFAULT_SETTINGS: Settings = {
     enabled: true,
     remainingBelowPct: 15,
     cooldownHours: 6,
+    recoveryNotify: true,
+    hysteresisPct: 5,
+    failureThreshold: 2,
+    planExpiresDays: 7,
   },
+  overlapPolicy: 'prefer-authoritative',
   webhooks: [],
   logSources: [],
 }

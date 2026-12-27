@@ -29,6 +29,8 @@ const MAP = {
   newapi: 'newapi-color',
   'opencode-go': 'opencode',
   'opencode-balance': 'opencode',
+  'copilot-plan': 'copilot-color',
+  workbuddy: 'workbuddy-color',
   gemini: 'gemini-color',
   groq: 'groq',
   'aliyun-bailian': 'bailian-color',

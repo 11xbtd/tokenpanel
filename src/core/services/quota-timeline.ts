@@ -1,5 +1,5 @@
 import type { QuotaDepletionForecast, QuotaSnapshot, QuotaWindow } from '../types'
-import { windowPeriodHours, windowUsedPct } from '../util/quota'
+import { isSlidingWindow, sameWindowCycle, windowPeriodHours, windowUsedPct } from '../util/quota'
 import { DAY_MS } from '../util/time'
 
 const MIN_OBSERVED_MS = 10 * 60_000
@@ -18,13 +18,15 @@ export function estimateQuotaDepletion(
   const remaining = Math.min(100, Math.max(0, 100 - used))
   if (remaining <= 0) return undefined
   const period = windowPeriodHours(window)
-  const since = Math.max(now - DAY_MS, period ? reset - period * 3_600_000 : 0)
+  const sliding = isSlidingWindow(window, history, now)
+  // 滑动窗口的 resetsAt 会随观测时间前移，reset - period ≈ now，不能用它当历史下界；取最近 24h 与窗口周期的小者。
+  const since = sliding ? now - Math.min(DAY_MS, (period ?? 24) * 3_600_000) : Math.max(now - DAY_MS, period ? reset - period * 3_600_000 : 0)
   const byTime = new Map<number, number>()
   for (const snapshot of history) {
     if (snapshot.status !== 'ok' || !Number.isFinite(snapshot.at) || snapshot.at < since || snapshot.at > now) continue
     const past = snapshot.windows?.find(item => item.key === window.key)
-    // 重置时间允许厂商秒级取整；更大的变化属于不同周期，不参与拟合。
-    if (!past?.resetsAt || Math.abs(past.resetsAt - reset) > 60_000) continue
+    // 固定窗口按重置时间对齐；滑动窗口按距重置的剩余时长对齐，避免历史样本被全部滤掉。
+    if (!past?.resetsAt || !sameWindowCycle(past.resetsAt, snapshot.at, window, now, reset, sliding)) continue
     const pastUsed = windowUsedPct(past)
     if (pastUsed === undefined || !Number.isFinite(pastUsed) || pastUsed < 0 || pastUsed > 100) continue
     byTime.set(snapshot.at, 100 - pastUsed)

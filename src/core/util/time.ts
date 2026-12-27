@@ -22,9 +22,14 @@ export function startOfMonth(ts: number): number {
 
 export function lastNDates(n: number, end = Date.now()): string[] {
   const out: string[] = []
-  const endStart = startOfDay(end)
-  for (let i = n - 1; i >= 0; i--) out.push(dateKey(endStart - i * DAY_MS))
-  return out
+  const cursor = new Date(end)
+  cursor.setHours(0, 0, 0, 0)
+  for (let i = 0; i < n; i += 1) {
+    out.push(dateKey(cursor.getTime()))
+    // 按日历日往前推，避免夏令时 23/25 小时日重复或漏掉一天。
+    cursor.setDate(cursor.getDate() - 1)
+  }
+  return out.reverse()
 }
 
 export function formatDateTime(ts?: number): string {

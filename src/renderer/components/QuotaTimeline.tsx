@@ -1,14 +1,14 @@
 import { useEffect, useState, type CSSProperties } from 'react'
-import { ChevronDown, Clock3, RefreshCw } from 'lucide-react'
+import { ChevronDown, RefreshCw } from 'lucide-react'
 import type { AccountSummary, QuotaDepletionForecast, QuotaWindow, WeeklyQuotaEstimate } from '../../core/types'
-import { quotaColorThresholds, windowUsedPct } from '../../core/util/quota'
+import { gatingWindowForWindow, quotaColorThresholds, quotaWindowRemainingPct, windowUsedPct } from '../../core/util/quota'
 import { DAY_MS, dateKey } from '../../core/util/time'
 import { useApp } from '../lib/app-context'
 import { formatDateTime, formatTokens, remainingTone } from '../lib/format'
 import { providerInkColor } from '../lib/provider-brand'
 import { useDark } from '../lib/theme'
 import { BrandIcon } from './BrandIcon'
-import { Section, Segmented, Spinner } from './Common'
+import { Segmented, Spinner } from './Common'
 
 type Range = 'day' | 'week' | 'all'
 interface Entry {
@@ -20,10 +20,10 @@ interface Entry {
   forecast?: QuotaDepletionForecast
   estimate?: WeeklyQuotaEstimate
   stale: boolean
+  gate?: { key: string; label: string; resumesAt?: number }
 }
 
-/** 折叠时显示的行数：行高压缩后 6 行仍比原来的 4 行矮。 */
-const VISIBLE_ROWS = 6
+const VISIBLE_ROWS = 5
 const TICKS = [0, 0.25, 0.5, 0.75, 1]
 const RANGE_OPTIONS: Array<{ value: Range; label: string }> = [
   { value: 'day', label: '24 小时' },
@@ -33,29 +33,35 @@ const RANGE_OPTIONS: Array<{ value: Range; label: string }> = [
 
 const pad = (value: number) => String(value).padStart(2, '0')
 
-/** 行内只放时刻，年份和星期留给悬停提示。 */
+function clockOnly(at: number): string {
+  const date = new Date(at)
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
 function clockLabel(at: number, now: number): string {
   const date = new Date(at)
-  const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`
-  return dateKey(at) === dateKey(now) ? clock : `${date.getMonth() + 1}/${date.getDate()} ${clock}`
+  return dateKey(at) === dateKey(now) ? clockOnly(at) : `${date.getMonth() + 1}/${date.getDate()} ${clockOnly(at)}`
 }
 
-/** 倒计时只保留最有信息量的两个单位，避免把行撑开。 */
+/** 自然语言倒计时：只保留两个主要单位，读起来像人话。 */
 function shortCountdown(at: number, now: number): string {
   const minutes = Math.ceil((at - now) / 60_000)
-  if (minutes < 60) return `${Math.max(minutes, 0)} 分`
+  if (minutes <= 0) return '即将重置'
+  if (minutes < 60) return `${minutes} 分钟后`
   const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours} 小时${minutes % 60 > 0 ? ` ${minutes % 60} 分` : ''}`
+  if (hours < 24) return minutes % 60 > 0 ? `${hours} 小时 ${minutes % 60} 分后` : `${hours} 小时后`
   const days = Math.floor(hours / 24)
-  return `${days} 天${hours % 24 > 0 ? ` ${hours % 24} 小时` : ''}`
+  return hours % 24 > 0 ? `${days} 天 ${hours % 24} 小时后` : `${days} 天后`
 }
 
+/** 刻度直接写真实时刻或日期，不再让用户把 +6h 换算成几点。 */
 function rulerLabels(range: Range, horizon: number, now: number): string[] {
-  return TICKS.map((tick) => {
-    if (tick === 0) return '现在'
-    if (range === 'day') return `+${Math.round(tick * 24)}h`
-    if (range === 'week') return `+${Math.round(tick * 7)}天`
-    const date = new Date(now + tick * horizon)
+  return TICKS.map((tick, index) => {
+    const at = now + tick * horizon
+    if (index === 0) return '现在'
+    const date = new Date(at)
+    if (range === 'day') return clockOnly(at)
+    if (range === 'week') return `${date.getMonth() + 1}/${date.getDate()}`
     return `${date.getMonth() + 1}/${date.getDate()}`
   })
 }
@@ -73,6 +79,7 @@ export function QuotaTimeline({ accounts, refreshingId, refreshing, onRefresh, o
   const [range, setRange] = useState<Range>('day')
   const [expanded, setExpanded] = useState(false)
   const [selected, setSelected] = useState<string | null>(null)
+  const [showGated, setShowGated] = useState(false)
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 60_000)
@@ -91,148 +98,223 @@ export function QuotaTimeline({ accounts, refreshingId, refreshing, onRefresh, o
         remaining: used !== undefined && Number.isFinite(used) ? Math.min(100, Math.max(0, 100 - used)) : undefined,
         forecast: !stale && forecast && now - forecast.observedTo <= staleAfter && reset && reset > now ? forecast : undefined,
         estimate: account.weeklyQuotaEstimates?.find(item => item.windowKey === window.key),
+        gate: reset && reset > now ? gatingWindowForWindow(window, account.windows ?? [], now) : undefined,
       }
     }),
   )
   if (entries.length === 0) return null
-  const known = entries.filter((entry): entry is Entry & { reset: number } => entry.reset !== undefined).sort((a, b) => a.reset - b.reset || a.id.localeCompare(b.id))
+
+  const knownAll = entries.filter((entry): entry is Entry & { reset: number } => entry.reset !== undefined).sort((a, b) => a.reset - b.reset || a.id.localeCompare(b.id))
+  // 大窗口耗尽未恢复时，小窗口的重置不带来可用性：默认从时间轴隐藏这些窗口，只展示真正决定可用性的节点。
+  const known = showGated ? knownAll : knownAll.filter((entry) => !entry.gate)
   const unknown = entries.filter(entry => entry.reset === undefined)
-  const horizon = range === 'day' ? DAY_MS : range === 'week' ? 7 * DAY_MS : Math.max(DAY_MS, ...known.map(entry => entry.reset - now))
+  const horizon = range === 'day' ? DAY_MS : range === 'week' ? 7 * DAY_MS : Math.max(DAY_MS, ...knownAll.map(entry => entry.reset - now))
+  const allWithin = knownAll.filter(entry => entry.reset <= now + horizon)
   const within = known.filter(entry => entry.reset <= now + horizon)
+  const hiddenInRange = allWithin.length - within.length
   const later = known.length - within.length
   const pending = within.filter(entry => entry.reset <= now)
   const upcoming = within.filter(entry => entry.reset > now)
   const visible = expanded ? within : within.slice(0, VISIBLE_ROWS)
   const next = known.find(entry => entry.reset > now)
+  // 真正“恢复可用”的时刻：被大窗口耗尽阻塞的套餐，取最晚解除阻塞的时间，而不是小窗口的重置时间。
+  const blockedAccounts = accounts
+    .filter((account) => account.enabled && account.decision?.usableNow === false)
+    .map((account) => {
+      const zeroResets = (account.windows ?? [])
+        .filter((w) => quotaWindowRemainingPct(w) === 0 && w.resetsAt && w.resetsAt > now)
+        .map((w) => w.resetsAt!)
+      const resumeAt = account.decision?.availableAt ?? (zeroResets.length ? Math.max(...zeroResets) : undefined)
+      return { account, resumeAt, label: account.decision?.bindingWindowLabel }
+    })
+    .sort((a, b) => (a.resumeAt ?? Number.MAX_SAFE_INTEGER) - (b.resumeAt ?? Number.MAX_SAFE_INTEGER))
+  const soonestResume = blockedAccounts[0]
   const risks = upcoming.filter(entry => entry.forecast && entry.forecast.depletesAt < entry.reset)
-  const rangeLabel = range === 'day' ? '24 小时' : range === 'week' ? '7 天' : '全部'
+  const hasShortfallVisible = visible.some(entry => entry.forecast && entry.reset && entry.forecast.depletesAt < entry.reset && !entry.stale && entry.remaining !== 0)
   const labels = rulerLabels(range, horizon, now)
-  const hasMore = within.length > VISIBLE_ROWS || later > 0 || unknown.length > 0
+  const hasMore = within.length > VISIBLE_ROWS || later > 0 || unknown.length > 0 || hiddenInRange > 0 || (showGated && knownAll.some((entry) => entry.gate))
 
   return (
-    <Section
-      className="quota-timeline"
-      title={<span className="flex items-center gap-1.5"><Clock3 size={13} />额度时间轴</span>}
-      extra={<Segmented ariaLabel="额度时间轴范围" value={range} onChange={value => { setRange(value); setExpanded(false) }} options={RANGE_OPTIONS} />}
-      bodyClassName="quota-timeline-body"
-    >
-      <div className="quota-timeline-meta">
-        <span className="min-w-0 flex-1 truncate">
-          {range === 'all' ? `全部 ${upcoming.length} 个窗口待重置` : `${rangeLabel}内 ${upcoming.length} 个窗口待重置`}
-          {pending.length > 0 ? <span style={{ color: 'var(--warn)' }}> · {pending.length} 个待刷新</span> : null}
-          {risks.length > 0 ? <span style={{ color: 'var(--warn)' }}> · {risks.length} 个可能提前用尽</span> : null}
-          {next ? <span className="faint"> · 最近 {next.account.label} {next.window.label} {clockLabel(next.reset, now)}</span> : null}
-        </span>
-        <span className="quota-timeline-legend">
-          <span><i className="quota-legend-reset" />重置时间</span>
-          <span><i className="quota-legend-depletion" />预计提前耗尽</span>
-        </span>
+    <section className="card quota-timeline overflow-hidden" aria-label="额度时间轴">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5" style={{ borderColor: 'var(--border)' }}>
+        <div className="flex items-baseline gap-2.5">
+          <h3 className="text-[12.5px] font-semibold">额度时间轴</h3>
+          <span className="text-[11px] faint">
+            {soonestResume ? (
+              <>
+                <span className="font-medium text-[var(--text-muted)]">恢复可用：</span>
+                {soonestResume.account.label}
+                {soonestResume.resumeAt ? ` · ${shortCountdown(soonestResume.resumeAt, now)}（${clockLabel(soonestResume.resumeAt, now)}）` : ' · 恢复时间待确认'}
+                {soonestResume.label ? ` · 卡在 ${soonestResume.label}` : ''}
+                {blockedAccounts.length > 1 ? ` · 共 ${blockedAccounts.length} 个套餐待恢复` : ''}
+              </>
+            ) : next ? (
+              <>最近重置：{next.account.label} · {next.window.label} · {shortCountdown(next.reset!, now)}（{clockLabel(next.reset!, now)}）</>
+            ) : (
+              '当前没有待重置窗口'
+            )}
+            {risks.length > 0 ? <span className="ml-2 font-medium" style={{ color: 'var(--warn)' }}>{risks.length} 个窗口可能提前耗尽</span> : null}
+          </span>
+        </div>
+        <Segmented ariaLabel="额度时间轴范围" value={range} onChange={value => { setRange(value); setExpanded(false) }} options={RANGE_OPTIONS} />
       </div>
 
-      {within.length > 0 ? (
-        <>
-          <div className="quota-timeline-ruler" aria-hidden="true">
-            <span />
-            <span />
-            <span className="quota-ruler-scale">
-              {labels.map((label, index) => <span key={TICKS[index]} style={{ left: `${TICKS[index] * 100}%` }}>{label}</span>)}
-            </span>
-            <span />
-            <span />
-          </div>
-          <ul className="quota-timeline-list">
-            {visible.map(entry => {
-              const { account, window, reset, remaining, forecast, estimate, stale } = entry
-              const expired = reset <= now
-              const tone = remainingTone(remaining, thresholds)
-              const toneColor = remaining === undefined ? 'var(--text-faint)' : tone === 'ok' ? providerInkColor(account.providerId, dark) : `var(--${tone})`
-              const open = selected === entry.id
-              const resetPosition = Math.max(0, Math.min(100, (reset - now) / horizon * 100))
-              const exhaustionPosition = forecast ? (forecast.depletesAt - now) / horizon * 100 : undefined
-              const shortfall = forecast !== undefined && forecast.depletesAt < reset
-              const busy = refreshing || refreshingId === account.accountId
-              const forecastText = expired ? '重置时间已到，请刷新确认新额度。'
-                : stale ? '当前为上次额度数据，刷新后再查看预估。'
-                : remaining === 0 ? '当前窗口额度已用尽，等待重置。'
-                : forecast ? shortfall
-                  ? forecast.depletesAt <= now ? '按近期节奏，预估耗尽时间已到，请刷新确认。' : `按近期节奏，预估 ${clockLabel(forecast.depletesAt, now)} 用尽，早于本次重置。`
-                  : '按近期节奏，预计余量可覆盖至本次重置。'
-                : '近期有效快照不足或余量变化较小，暂不预估耗尽时间。'
-              return (
-                <li key={entry.id} style={{ '--quota-brand': providerInkColor(account.providerId, dark) } as CSSProperties}>
-                  <div className="quota-timeline-row">
-                    <button
-                      type="button"
-                      className="quota-timeline-main"
-                      aria-expanded={open}
-                      aria-controls={`quota-detail-${entry.id}`}
-                      onClick={() => setSelected(open ? null : entry.id)}
-                      title={`${account.label} · ${window.label}；${forecastText}${expired ? '' : `；${formatDateTime(reset)} 重置`}`}
-                    >
-                      <span className="quota-timeline-identity">
-                        <BrandIcon providerId={account.providerId} label={account.label} size={18} radius={5} />
-                        <span className="truncate text-[11.5px] font-medium">{account.label}</span>
-                        <span className="truncate text-[10px] faint">{window.label}</span>
-                        {stale ? <span className="quota-timeline-stale">上次数据</span> : null}
-                      </span>
-                      <span className="quota-timeline-left">
-                        <span className="faint">剩 </span>
-                        <span style={{ color: toneColor }}>{remaining !== undefined ? `${remaining.toFixed(0)}%` : '—'}</span>
-                      </span>
-                      <span className="quota-time-lane" aria-hidden="true">
-                        {TICKS.map(tick => <i key={tick} className="quota-time-grid" style={{ left: `${tick * 100}%` }} />)}
-                        <i className="quota-time-track" />
-                        <i className="quota-time-line" style={{ width: `${resetPosition}%` }} />
-                        <i className="quota-reset-marker" data-expired={expired || undefined} style={{ left: `${resetPosition}%` }} />
-                        {shortfall && exhaustionPosition !== undefined && exhaustionPosition >= 0 && exhaustionPosition <= 100 ? <i className="quota-depletion-marker" style={{ left: `${exhaustionPosition}%` }} /> : null}
-                      </span>
-                      <span className="quota-timeline-when" style={expired ? { color: 'var(--warn)' } : undefined}>
-                        <span className="num">{expired ? '已到期' : clockLabel(reset, now)}</span>
-                        <span className="faint quota-when-count"> · {expired ? '待刷新' : shortCountdown(reset, now)}</span>
-                      </span>
-                      <ChevronDown size={12} className={`quota-row-chevron ${open ? 'rotate-180' : ''}`} />
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-ghost quota-row-refresh"
-                      disabled={busy}
-                      aria-label={`刷新时间轴中的${account.label} ${window.label}`}
-                      title={`刷新 ${account.label} 的全部窗口`}
-                      onClick={() => void onRefresh(account.accountId)}
-                    >
-                      {busy ? <Spinner size={11} /> : <RefreshCw size={11} />}
-                    </button>
-                  </div>
-                  {open ? (
-                    <div id={`quota-detail-${entry.id}`} className="quota-window-detail">
-                      <p style={{ color: shortfall || expired ? 'var(--warn)' : 'var(--text-muted)' }}>{forecastText}</p>
-                      {forecast ? <p className="mt-0.5 faint">依据 {forecast.sampleCount} 次快照（{formatDateTime(forecast.observedFrom)}–{formatDateTime(forecast.observedTo)}），每小时约 {forecast.remainingPctPerHour.toFixed(1)} 个百分点。</p> : null}
-                      {estimate ? <p className="mt-0.5 faint">当前额度已用 {estimate.usedPct.toFixed(1)}%，本机在周期内记录 {formatTokens(estimate.usedTokens)} token。按相邻快照增量估算，周额度 ≥ {formatTokens(estimate.estimatedTotalTokens)} token（{formatDateTime(estimate.observedFrom)}–{formatDateTime(estimate.observedTo)}：{formatTokens(estimate.observedTokens)} token / {estimate.observedPct.toFixed(1)} 个百分点）。{estimate.externalUsageDetected ? '有区间额度上涨但本机无记录，可能来自其他设备或未导入的日志，真实额度会更高。' : '其他设备或未接入日志的用量会让真实额度更高。'}</p> : null}
-                      <div className="mt-1 flex flex-wrap items-center justify-between gap-2 faint">
-                        <span>
-                          {expired ? `原定 ${formatDateTime(reset)}` : `${formatDateTime(reset)} 重置`}
-                          {account.quotaUpdatedAt ? ` · 额度更新于 ${formatDateTime(account.quotaUpdatedAt)}` : ''}
-                        </span>
-                        <button type="button" className="inline-link" onClick={() => onEdit(account.accountId)}>账户设置</button>
-                      </div>
-                    </div>
-                  ) : null}
-                </li>
-              )
-            })}
-          </ul>
-        </>
-      ) : (
-        <div className="quota-timeline-empty">{known.length > 0 ? `${rangeLabel}内没有待重置的窗口。` : '账户尚未提供可用的重置时间。'}</div>
-      )}
+      <div className="quota-timeline-body">
+        {within.length > 0 ? (
+          <>
+            <div className="quota-timeline-ruler" aria-hidden="true">
+              <span className="quota-ruler-name">账户 · 窗口</span>
+              <span className="quota-ruler-scale">
+                {labels.map((label, index) => (
+                  <span key={TICKS[index]} style={{ left: `${TICKS[index] * 100}%` }}>{label}</span>
+                ))}
+              </span>
+              <span className="quota-ruler-when">重置时刻</span>
+              <span />
+            </div>
+            <ul className="quota-timeline-list">
+              {visible.map(entry => {
+                const { account, window, reset, remaining, forecast, estimate, stale } = entry
+                const expired = reset <= now
+                const tone = remainingTone(remaining, thresholds)
+                const toneColor = remaining === undefined ? 'var(--text-faint)' : tone === 'ok' ? providerInkColor(account.providerId, dark) : `var(--${tone})`
+                const open = selected === entry.id
+                const resetPosition = Math.max(0, Math.min(100, ((reset - now) / horizon) * 100))
+                const exhaustionPosition = forecast ? ((forecast.depletesAt - now) / horizon) * 100 : undefined
+                const shortfall = Boolean(forecast && !stale && remaining !== 0 && forecast.depletesAt < reset)
+                const gapStart = exhaustionPosition !== undefined ? Math.max(0, Math.min(100, exhaustionPosition)) : 0
+                const showGap = shortfall && gapStart < resetPosition
+                const gate = entry.gate
+                const gateText = gate
+                  ? `虽然本窗口在 ${clockLabel(reset, now)} 重置，但 ${gate.label} 窗口额度已耗尽，预计要到 ${gate.resumesAt ? formatDateTime(gate.resumesAt) : '该窗口重置后'} 才能真正恢复可用。`
+                  : ''
+                const busy = refreshing || refreshingId === account.accountId
+                const forecastText = expired ? '重置时间已到，点右侧刷新可确认最新额度。'
+                  : stale ? '当前显示上次同步的额度，刷新后可获得最新预估。'
+                  : remaining === 0 ? '当前窗口额度已用尽，等待重置恢复。'
+                  : forecast ? shortfall
+                    ? forecast.depletesAt <= now ? '按近期消耗节奏，预估耗尽时间已到，建议刷新确认。' : `按近期消耗节奏，预计在 ${clockLabel(forecast.depletesAt, now)} 提前用完（比重置早），图中橙色段为空窗期。`
+                    : '按近期消耗节奏，现有额度足够支撑到本次重置。'
+                  : '近期有效快照较少或余量变化较小，暂不预估提前耗尽。'
 
-      {hasMore ? (
-        <div className="quota-timeline-more">
-          {within.length > VISIBLE_ROWS ? <button type="button" className="inline-link" onClick={() => setExpanded(!expanded)}>{expanded ? '收起窗口' : `展开另外 ${within.length - VISIBLE_ROWS} 个窗口`}</button> : null}
-          {later > 0 ? <button type="button" className="inline-link" onClick={() => { setRange(range === 'day' ? 'week' : 'all'); setExpanded(false) }}>另有 {later} 个更晚的窗口</button> : null}
-          {unknown.length > 0 ? <span title={unknown.map(entry => `${entry.account.label} · ${entry.window.label}`).join('\n')}>{unknown.length} 个窗口未提供重置时间</span> : null}
+                return (
+                  <li key={entry.id} style={{ '--quota-brand': providerInkColor(account.providerId, dark) } as CSSProperties}>
+                    <div className="quota-timeline-row">
+                      <button
+                        type="button"
+                        className="quota-timeline-main"
+                        aria-expanded={open}
+                        aria-controls={`quota-detail-${entry.id}`}
+                        onClick={() => setSelected(open ? null : entry.id)}
+                        title={`${account.label} · ${window.label}；${forecastText}${expired ? '' : `；${formatDateTime(reset)} 重置`}`}
+                      >
+                        <span className="quota-timeline-identity">
+                          <BrandIcon providerId={account.providerId} label={account.label} size={24} radius={6} />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-[12px] font-medium">{account.label}</span>
+                            <span className="mt-0.5 flex items-center gap-1.5 text-[11px] faint">
+                              <span className="truncate">{window.label}</span>
+                              <span className="shrink-0 font-medium num" style={{ color: toneColor }}>剩 {remaining !== undefined ? `${remaining.toFixed(0)}%` : '—'}</span>
+                            </span>
+                          </span>
+                          {stale ? <span className="quota-timeline-stale">旧数据</span> : null}
+                        </span>
+                        <span className="quota-time-lane" aria-hidden="true">
+                          {TICKS.map(tick => <i key={tick} className="quota-time-grid" style={{ left: `${tick * 100}%` }} />)}
+                          <i className="quota-time-track" />
+                          <i className="quota-time-line" style={{ width: `${resetPosition}%` }} />
+                          {showGap ? (
+                            <i
+                              className="quota-shortfall-band"
+                              style={{ left: `${gapStart}%`, width: `${resetPosition - gapStart}%` }}
+                            />
+                          ) : null}
+                          <i className="quota-reset-marker" data-expired={expired || undefined} data-gated={gate ? 'true' : undefined} style={{ left: `${resetPosition}%` }} />
+                          {showGap && exhaustionPosition !== undefined && exhaustionPosition >= 0 && exhaustionPosition <= 100 ? (
+                            <i className="quota-depletion-marker" style={{ left: `${exhaustionPosition}%` }} />
+                          ) : null}
+                        </span>
+                        <span className="quota-timeline-when">
+                          <span className="block text-[12.5px] font-semibold num" style={expired ? { color: 'var(--warn)' } : undefined}>
+                            {expired ? '待刷新' : clockLabel(reset, now)}
+                          </span>
+                          {gate ? (
+                            <span className="mt-0.5 block text-[11px]" style={{ color: 'var(--warn)' }} title={gateText}>重置后仍受限</span>
+                          ) : (
+                            <span className="mt-0.5 block text-[11px] faint">{expired ? `原定 ${shortCountdown(reset, now)}` : shortCountdown(reset, now)}</span>
+                          )}
+                        </span>
+                        <ChevronDown size={13} className={`quota-row-chevron ${open ? 'rotate-180' : ''}`} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost quota-row-refresh"
+                        disabled={busy}
+                        aria-label={`刷新 ${account.label}`}
+                        title={`刷新 ${account.label} 的最新额度`}
+                        onClick={() => void onRefresh(account.accountId)}
+                      >
+                        {busy ? <Spinner size={12} /> : <RefreshCw size={12} />}
+                      </button>
+                    </div>
+                    {open ? (
+                      <div id={`quota-detail-${entry.id}`} className="quota-window-detail">
+                        {gate ? <p className="mb-1 text-[11.5px]" style={{ color: 'var(--warn)' }}>{gateText}</p> : null}
+                        <p className="text-[11.5px]" style={{ color: shortfall || expired ? 'var(--warn)' : 'var(--text-muted)' }}>{forecastText}</p>
+                        {forecast ? <p className="mt-1 text-[11px] faint">依据 {forecast.sampleCount} 次快照（{formatDateTime(forecast.observedFrom)}–{formatDateTime(forecast.observedTo)}），每小时约变化 {forecast.remainingPctPerHour.toFixed(1)} 个百分点。</p> : null}
+                        {estimate ? <p className="mt-1 text-[11px] faint">按多段区间中位数反推（原始 token 口径），{estimate.quotaLabel ?? '总额度'}约 {formatTokens(estimate.estimatedTotalTokens)} token。本机周期内记录 {formatTokens(estimate.usedTokens)} 原始 token，本机日志约解释当前已用额度的 {estimate.localCoveragePct !== undefined ? `${Math.round(estimate.localCoveragePct)}%` : '—'}{estimate.externalUsageDetected || (estimate.localCoveragePct !== undefined && estimate.localCoveragePct < 50) ? '，其余消耗来自网页端或其他设备' : ''}。</p> : null}
+                        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] faint">
+                          <span>
+                            {formatDateTime(reset)} 重置
+                            {account.quotaUpdatedAt ? ` · 额度同步于 ${formatDateTime(account.quotaUpdatedAt)}` : ''}
+                          </span>
+                          <button type="button" className="inline-link" onClick={() => onEdit(account.accountId)}>编辑账户设置</button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </li>
+                )
+              })}
+            </ul>
+          </>
+        ) : (
+          <div className="quota-timeline-empty">
+            {next ? (
+              <>
+                <span>{range === 'day' ? '未来 24 小时内' : `${range === 'week' ? '7 天内' : '所选范围内'}`}没有会实际恢复可用额度的重置。最近的 {next.account.label}（{next.window.label}）将在 {clockLabel(next.reset!, now)} 重置（{shortCountdown(next.reset!, now)}）。</span>
+                <button type="button" className="inline-link ml-2" onClick={() => { setRange(range === 'day' ? 'week' : 'all'); setExpanded(false) }}>切换查看</button>
+              </>
+            ) : (
+              '当前没有已排期的窗口重置。'
+            )}
+          </div>
+        )}
+
+        <div className="quota-timeline-footer">
+          <span className="quota-timeline-footer-left">
+            {pending.length > 0 ? <span style={{ color: 'var(--warn)' }}>{pending.length} 个窗口重置时间已过，点刷新获取新周期</span> : null}
+            {hasShortfallVisible ? (
+              <span className="quota-timeline-legend">
+                <span><i className="quota-legend-depletion" />提前耗尽</span>
+                <span><i className="quota-legend-gap" />耗尽到重置的空窗</span>
+              </span>
+            ) : null}
+            {hiddenInRange > 0 ? (
+              <span>已隐藏 {hiddenInRange} 个受大窗口压制、重置后仍不可用的窗口</span>
+            ) : null}
+          </span>
+          {hasMore ? (
+            <div className="flex flex-wrap items-center gap-3">
+              {hiddenInRange > 0 || (showGated && knownAll.some((entry) => entry.gate)) ? (
+                <button type="button" className="inline-link" onClick={() => { setShowGated(!showGated); setExpanded(true) }}>{showGated ? '收起受限小窗口' : '显示这些窗口'}</button>
+              ) : null}
+              {within.length > VISIBLE_ROWS ? <button type="button" className="inline-link" onClick={() => setExpanded(!expanded)}>{expanded ? '收起' : `展开其余 ${within.length - VISIBLE_ROWS} 个`}</button> : null}
+              {later > 0 ? <button type="button" className="inline-link" onClick={() => { setRange(range === 'day' ? 'week' : 'all'); setExpanded(false) }}>另有 {later} 个更晚窗口，切换查看 ›</button> : null}
+              {unknown.length > 0 ? <span title={unknown.map(entry => `${entry.account.label} · ${entry.window.label}`).join('\n')}>{unknown.length} 个窗口无重置时间</span> : null}
+            </div>
+          ) : null}
         </div>
-      ) : null}
-    </Section>
+      </div>
+    </section>
   )
 }

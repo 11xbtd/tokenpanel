@@ -24,6 +24,22 @@ interface DshRow {
 }
 
 /**
+ * DSH 会话目录的第一层目录名是编码后的工作区路径（如 `--D-DeepSeek~0020Harness--` = `D:\DeepSeek Harness`）。
+ * 解码后取 basename 作为项目名，避免把含转义符的长编码串直接展示在图表上。
+ */
+export function decodeDshWorkspace(folderName: string): string | undefined {
+  if (!folderName.startsWith('--')) return undefined
+  const inner = folderName.replace(/^--/, '').replace(/--$/, '')
+  if (!inner) return undefined
+  const decoded = inner
+    .replace(/~([0-9a-fA-F]{4})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/-/g, '\\')
+  const parts = decoded.split(/[\\/]/).filter(Boolean)
+  const base = parts[parts.length - 1]?.trim()
+  return base || undefined
+}
+
+/**
  * DeepSeek Harness（dsh，github.com/deepseek-ai/deepseek-harness）的会话日志：
  * ~/.dsh/sessions/<项目>/session-<id>/session.jsonl.zstd —— 多个 zstd 帧拼成的 JSONL。
  * 每行 assistant/message 带这次调用的 usage，model/selection 行给出当前用的模型。
@@ -43,6 +59,7 @@ export function createDshAdapter(homeOverride?: string): LogSourceAdapter {
     name: 'DeepSeek Harness',
     description: '读取 DeepSeek Harness 的 zstd 会话日志，取每次调用的 token 用量、模型，以及由 step/start→首包→message 时间戳算出的首字延迟与输出速度。',
     capabilities: { tokens: true, cache: true, speed: true, ttft: true },
+    version: 2,
     reset() {
       parsedSizes.clear()
     },
@@ -60,9 +77,12 @@ export function createDshAdapter(homeOverride?: string): LogSourceAdapter {
       for (const file of files) {
         const stat = await statFile(file)
         if (!stat) continue
+        const sessionDir = path.dirname(file)
+        const project = decodeDshWorkspace(path.basename(path.dirname(sessionDir)))
         stats.push({
           path: file,
-          sessionId: path.basename(path.dirname(file)).replace(/^session-/, ''),
+          sessionId: path.basename(sessionDir).replace(/^session-/, ''),
+          ...(project ? { project } : {}),
           agentId: path.basename(file),
           size: stat.size,
           mtimeMs: stat.mtimeMs,
@@ -149,6 +169,8 @@ export function createDshAdapter(homeOverride?: string): LogSourceAdapter {
               : undefined
           records.push({
             externalId: `dsh:${file.sessionId}:${turn}:${step}:${ts}`,
+            sessionId: file.sessionId,
+            ...(file.project ? { project: file.project } : {}),
             ts,
             model,
             inputTokens: input,

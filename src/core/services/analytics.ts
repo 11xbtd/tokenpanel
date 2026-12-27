@@ -15,6 +15,7 @@ import { convertCurrency } from '../util/money'
 import { numberValue } from '../util/json'
 import { accountBillingMode } from '../logs/attribution'
 import { DAY_MS, dateKey, lastNDates, startOfDay, startOfMonth } from '../util/time'
+import { applyModelAlias, recordDayKey } from '../util/model'
 import { manualBalanceOf, manualWindowsOf } from './manual'
 import { estimateQuotaDepletion } from './quota-timeline'
 import { estimateWeeklyQuota } from './weekly-quota'
@@ -168,6 +169,7 @@ export function buildOverview(args: OverviewArgs): Overview {
 
   const dates = lastNDates(args.days, now)
   const sparkDates = lastNDates(7, now)
+  const canonicalModel = (model: string) => applyModelAlias(model, args.settings.modelAliases)
   const sparkIndex = new Map(sparkDates.map((date, index) => [date, index]))
   const emptyDay = () => ({ costUsd: 0, actualUsd: 0, tokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 })
   const trendMap = new Map(dates.map((date) => [date, { date, ...emptyDay() }]))
@@ -224,7 +226,7 @@ export function buildOverview(args: OverviewArgs): Overview {
         stat.last = { ts: record.ts, model: record.model, durationMs: record.durationMs }
       }
       if (record.ts >= sevenStart) {
-        const sparkIdx = sparkIndex.get(dateKey(record.ts))
+        const sparkIdx = sparkIndex.get(recordDayKey(record))
         if (sparkIdx !== undefined) stat.tokenSpark[sparkIdx] += tokens
       }
       // 区间口径：卡片上的输入/输出/缓存/速度/首字只算所选区间。
@@ -249,7 +251,7 @@ export function buildOverview(args: OverviewArgs): Overview {
     if (isToday) {
       todayUsd += usd
       todayTokens += tokens
-      addHourly(hourApiByModel, record.model, record.ts, tokens)
+      addHourly(hourApiByModel, canonicalModel(record.model), record.ts, tokens)
       todayInput += record.inputTokens
       todayOutput += record.outputTokens
       todayCacheRead += record.cacheReadTokens
@@ -277,7 +279,7 @@ export function buildOverview(args: OverviewArgs): Overview {
       if (isSeven && !record.costEstimated) stat.sevenActualUsd += usd
     }
     if (record.ts >= rangeStart) {
-      const bucket = trendMap.get(dateKey(record.ts))
+      const bucket = trendMap.get(recordDayKey(record))
       if (bucket) {
         bucket.costUsd += usd
         if (!record.costEstimated) bucket.actualUsd += usd
@@ -287,8 +289,9 @@ export function buildOverview(args: OverviewArgs): Overview {
         bucket.cacheRead += record.cacheReadTokens
         bucket.cacheWrite += record.cacheWriteTokens
       }
+      const modelKey = canonicalModel(record.model)
       const model =
-        modelMap.get(record.model) ??
+        modelMap.get(modelKey) ??
         {
           costUsd: 0,
           actualUsd: 0,
@@ -316,16 +319,16 @@ export function buildOverview(args: OverviewArgs): Overview {
       if (typeof modelProviderHint === 'string' && modelProviderHint) model.providers.add(modelProviderHint)
       if (record.costEstimated) model.estimated += usd
       else model.actualUsd += usd
-      modelMap.set(record.model, model)
-      const modelDay = apiModelDayMap.get(record.model) ?? new Map<string, number>()
-      modelDay.set(dateKey(record.ts), (modelDay.get(dateKey(record.ts)) ?? 0) + tokens)
-      apiModelDayMap.set(record.model, modelDay)
+      modelMap.set(modelKey, model)
+      const modelDay = apiModelDayMap.get(modelKey) ?? new Map<string, number>()
+      modelDay.set(recordDayKey(record), (modelDay.get(recordDayKey(record)) ?? 0) + tokens)
+      apiModelDayMap.set(modelKey, modelDay)
       const acc = accountRange.get(record.accountId) ?? { costUsd: 0, actualUsd: 0, tokens: 0 }
       acc.costUsd += usd
       if (!record.costEstimated) acc.actualUsd += usd
       acc.tokens += tokens
       accountRange.set(record.accountId, acc)
-      const dayKey = dateKey(record.ts)
+      const dayKey = recordDayKey(record)
       const trendAccountKey = `${dayKey}|${record.accountId}`
       const trendAccount = trendAccountMap.get(trendAccountKey) ?? {
         date: dayKey,
@@ -382,7 +385,7 @@ export function buildOverview(args: OverviewArgs): Overview {
     const isMonth = record.ts >= monthStart
     if (isToday) {
       planTodayTokens += tokens
-      addHourly(hourPlanByModel, record.model, record.ts, tokens)
+      addHourly(hourPlanByModel, canonicalModel(record.model), record.ts, tokens)
     }
     if (isMonth) planMonthTokens += tokens
     planAllTokens += tokens
@@ -391,7 +394,7 @@ export function buildOverview(args: OverviewArgs): Overview {
     planFirstTs = planFirstTs === undefined ? record.ts : Math.min(planFirstTs, record.ts)
     planLastTs = planLastTs === undefined ? record.ts : Math.max(planLastTs, record.ts)
 
-    const day = dateKey(record.ts)
+    const day = recordDayKey(record)
     // 走势、模型 Top 与"缓存命中/首字"这组指标都跟着所选区间；累计口径仍是全历史。
     if (record.ts >= rangeStart) {
       planRangeTokens += tokens
@@ -421,9 +424,10 @@ export function buildOverview(args: OverviewArgs): Overview {
       bucket.cacheWrite += record.cacheWriteTokens
       planTrendMap.set(day, bucket)
 
-      const modelDay = planModelDayMap.get(record.model) ?? new Map<string, number>()
+      const modelKey = canonicalModel(record.model)
+      const modelDay = planModelDayMap.get(modelKey) ?? new Map<string, number>()
       modelDay.set(day, (modelDay.get(day) ?? 0) + tokens)
-      planModelDayMap.set(record.model, modelDay)
+      planModelDayMap.set(modelKey, modelDay)
     }
 
     const stat = planPerAccount.get(record.accountId)
@@ -455,7 +459,8 @@ export function buildOverview(args: OverviewArgs): Overview {
     }
 
     if (record.ts >= rangeStart) {
-      const model = planModelMap.get(record.model) ?? {
+      const modelKey = canonicalModel(record.model)
+      const model = planModelMap.get(modelKey) ?? {
         tokens: 0,
         calls: 0,
         cacheRead: 0,
@@ -476,7 +481,7 @@ export function buildOverview(args: OverviewArgs): Overview {
       }
       const providerHint = record.meta?.provider
       if (typeof providerHint === 'string' && providerHint) model.providers.add(providerHint)
-      planModelMap.set(record.model, model)
+      planModelMap.set(modelKey, model)
     }
   }
 

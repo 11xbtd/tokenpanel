@@ -50,6 +50,7 @@ async function downloadText(filename: string, content: string): Promise<void> {
 
 const httpServices: PanelServices = {
   getBootstrap: () => request('/api/bootstrap'),
+  getLocalSubscriptions: () => request('/api/local-subscriptions'),
   saveAccount: (input) =>
     request(input.id ? `/api/accounts/${encodeURIComponent(input.id)}` : '/api/accounts', {
       method: input.id ? 'PATCH' : 'POST',
@@ -81,6 +82,16 @@ const httpServices: PanelServices = {
         pageSize: filters.pageSize,
       })}`,
     ),
+  getSessionInsights: (range) => request(`/api/session-insights${query({ from: range?.from, to: range?.to })}`),
+  comparePeriods: (range) => request('/api/period-compare', { method: 'POST', body: JSON.stringify(range) }),
+  getSessionTurns: (range) => request(`/api/session-turns${query({ sessionId: range.sessionId, clientId: range.clientId })}`),
+  setLimitHit: (accountId, input) =>
+    request(`/api/accounts/${encodeURIComponent(accountId)}/limit-hit`, {
+      method: 'POST',
+      body: JSON.stringify(input ?? { clear: true }),
+    }),
+  getProviderStatuses: (force) => request(`/api/provider-status${query({ force: force ? 1 : undefined })}`),
+  getDeviceSync: (publish) => (publish ? request('/api/device-sync/publish', { method: 'POST', body: '{}' }) : request('/api/device-sync')),
   addLedger: (entry) => request('/api/ledger', { method: 'POST', body: JSON.stringify(entry) }),
   listLedger: (accountId) => request(`/api/ledger${query({ accountId })}`),
   importUsageCsv: (text, defaultAccountId) =>
@@ -93,8 +104,20 @@ const httpServices: PanelServices = {
     return response.text()
   },
   exportBackup: async (includeSecrets) => {
-    const response = await fetch(`/api/export/backup${includeSecrets ? '?secrets=1' : ''}`)
-    if (!response.ok) throw new Error(`导出失败：HTTP ${response.status}`)
+    const response = await fetch('/api/export/backup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ secrets: includeSecrets }),
+    })
+    if (!response.ok) {
+      let message = `导出失败：HTTP ${response.status}`
+      try {
+        message = (await response.json())?.error?.message ?? message
+      } catch {
+        // 保留 HTTP 状态
+      }
+      throw new Error(message)
+    }
     return response.text()
   },
   getDiagnostics: () => request('/api/diagnostics'),

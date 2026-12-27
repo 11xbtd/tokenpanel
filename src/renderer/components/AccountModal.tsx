@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ChevronDown, ExternalLink, Plus, Trash2 } from 'lucide-react'
+import { ChevronDown, ExternalLink, Plus, Trash2, Zap } from 'lucide-react'
 import type {
   AccountOptions,
   AccountPublic,
   CustomHttpConfig,
+  LocalSubscriptionCandidate,
   ManualWindow,
   ProviderPreset,
 } from '../../core/types'
@@ -36,26 +37,38 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
 
 const EMPTY_CUSTOM: CustomHttpConfig = { method: 'GET' }
 
+const AUTO_MODE_DESCRIPTION: Record<string, string> = {
+  'kimi-code-plan': '自动读取本机已登录 Kimi 桌面版的有效登录态，查月度共享额度并同步到期日（Go 档可用），无需复制 Cookie。',
+  'codex-plan': '自动只读 ~/.codex/auth.json 的本机 Codex 登录态查 5 小时 / 7 天额度；过期后在终端运行 codex login 即可自动续上。',
+  'claude-plan': '自动读取本机 Claude Code 登录态查 5 小时 / 7 天额度；过期后运行 claude 重新登录即可（claude setup-token 令牌不支持查额度）。',
+  'copilot-plan': '自动读取本机 gh CLI 登录 token 查高级请求 / Chat 月度额度（账号需有有效 Copilot 订阅）；也可手动填 GitHub Token。',
+  'opencode-go': '自动读取本机 OpenCode CLI 本地凭证（opencode.db 或 auth.json）查 5 小时 / 每周 / 每月额度，无需复制 Key。',
+}
+
 export function AccountModal({
   open,
   account,
   providers,
+  existingProviderIds = [],
   onClose,
   onSaved,
 }: {
   open: boolean
   account?: AccountPublic
   providers: ProviderPreset[]
+  existingProviderIds?: string[]
   onClose: () => void
   onSaved: (account: AccountPublic) => Promise<void> | void
 }) {
   const [providerId, setProviderId] = useState('deepseek')
   const [label, setLabel] = useState('')
   const [auth, setAuth] = useState<Record<string, string>>({})
+  const [clearAuth, setClearAuth] = useState(false)
   const [baseUrl, setBaseUrl] = useState('')
   const [quotaPerUnit, setQuotaPerUnit] = useState('')
   const [balanceBelow, setBalanceBelow] = useState('')
   const [remainingBelow, setRemainingBelow] = useState('')
+  const [planExpiresInput, setPlanExpiresInput] = useState('')
   const [manualAmount, setManualAmount] = useState('')
   const [manualCurrency, setManualCurrency] = useState<'CNY' | 'USD'>('CNY')
   const [planLabel, setPlanLabel] = useState('')
@@ -63,27 +76,50 @@ export function AccountModal({
   const [custom, setCustom] = useState<CustomHttpConfig>(EMPTY_CUSTOM)
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [localSubs, setLocalSubs] = useState<LocalSubscriptionCandidate[]>([])
+  const [quickAdding, setQuickAdding] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     if (!open) return
+    let cancelled = false
+    setLocalSubs([])
+    setQuickAdding(null)
+    if (!account) {
+      services.getLocalSubscriptions()
+        .then((list) => { if (!cancelled) setLocalSubs(list) })
+        .catch(() => undefined)
+    }
     const initialId = account?.providerId ?? 'deepseek'
     setProviderId(initialId)
     setLabel(account?.label ?? '')
     setAuth({})
+    setClearAuth(false)
     setBaseUrl(account?.options.baseUrl ?? '')
     setQuotaPerUnit(account?.options.quotaPerUnit ? String(account.options.quotaPerUnit) : '')
     setBalanceBelow(account?.options.thresholds?.balanceBelow !== undefined ? String(account.options.thresholds.balanceBelow) : '')
     setRemainingBelow(
       account?.options.thresholds?.remainingBelowPct !== undefined ? String(account.options.thresholds.remainingBelowPct) : '',
     )
+    setPlanExpiresInput(toLocalInput(account?.options.planExpiresAt))
     setManualAmount(account?.options.manualBalance ? String(account.options.manualBalance.amount) : '')
     setManualCurrency(account?.options.manualBalance?.currency ?? 'CNY')
     setPlanLabel(account?.options.manualPlan?.planLabel ?? '')
     setWindows(account?.options.manualPlan?.windows?.map((window) => ({ ...window })) ?? [])
     setCustom(account?.options.custom ? { ...account.options.custom } : EMPTY_CUSTOM)
-    setShowAdvanced(false)
+    const initialPresetBase = providers.find((item) => item.id === (account?.providerId ?? 'deepseek'))?.baseUrl
+    setShowAdvanced(
+      Boolean(
+        account &&
+          (account.options.planExpiresAt !== undefined ||
+            account.options.thresholds?.balanceBelow !== undefined ||
+            account.options.thresholds?.remainingBelowPct !== undefined ||
+            account.options.quotaPerUnit !== undefined ||
+            (account.options.baseUrl !== undefined && account.options.baseUrl !== initialPresetBase)),
+      ),
+    )
     setError(null)
+    return () => { cancelled = true }
   }, [open, account?.id])
 
   const preset = useMemo(() => providers.find((provider) => provider.id === providerId) ?? providers[0], [providers, providerId])
@@ -126,6 +162,9 @@ export function AccountModal({
       if (balanceBelow.trim() !== '') thresholds.balanceBelow = Number(balanceBelow)
       if (remainingBelow.trim() !== '') thresholds.remainingBelowPct = Number(remainingBelow)
       if (Object.keys(thresholds).length > 0) options.thresholds = thresholds
+      const expiresAt = fromLocalInput(planExpiresInput)
+      if (expiresAt !== undefined) options.planExpiresAt = expiresAt
+      if (account?.options.accountTag) options.accountTag = account.options.accountTag
 
       if (isManual) {
         if (manualAmount.trim() !== '') options.manualBalance = { amount: Number(manualAmount), currency: manualCurrency }
@@ -163,6 +202,7 @@ export function AccountModal({
         label: label.trim() || undefined,
         enabled: account?.enabled ?? true,
         auth: authPayload,
+        ...(clearAuth ? { clearAuth: true } : {}),
         options,
       })
       await onSaved(saved)
@@ -173,7 +213,27 @@ export function AccountModal({
     }
   }
 
+  const quickAdd = async (candidate: LocalSubscriptionCandidate) => {
+    if (quickAdding) return
+    setQuickAdding(candidate.providerId)
+    setError(null)
+    try {
+      const saved = await services.saveAccount({
+        providerId: candidate.providerId,
+        label: candidate.name,
+        clearAuth: true,
+        auth: {},
+      })
+      await onSaved(saved)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+      setQuickAdding(null)
+    }
+  }
+
   if (!preset) return null
+
+  const quickCandidates = !account ? localSubs.filter((item) => item.available) : []
 
   return (
     <Modal
@@ -193,23 +253,55 @@ export function AccountModal({
       }
     >
       <div className="space-y-4">
-        <div className="rounded-xl border p-3" style={{ borderColor: 'var(--border)', background: 'var(--surface-2)' }}>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Badge tone={preset.stability === 'experimental' ? 'warn' : preset.stability === 'manual' ? 'default' : 'accent'}>
-              {STABILITY_LABELS[preset.stability]}
-            </Badge>
-            <Badge>{CATEGORY_LABELS[preset.category]}</Badge>
+        {quickCandidates.length > 0 ? (
+          <div className="rounded-xl border p-3" style={{ borderColor: 'var(--border)', background: 'var(--surface-2)' }}>
+            <div className="mb-2 flex items-center justify-between text-[12px] font-semibold">
+              <span>本机已登录的订阅 · 一键接入</span>
+              <span className="text-[10px] font-normal faint">自动读取本地 Token，无需手填</span>
+            </div>
+            <div className="space-y-1.5">
+              {quickCandidates.map((item) => {
+                const added = existingProviderIds.includes(item.providerId)
+                return (
+                  <div key={item.providerId} className="flex items-center justify-between gap-3 rounded-lg px-2 py-1.5" style={{ background: 'var(--surface)' }}>
+                    <div className="min-w-0">
+                      <div className="text-[12px] font-medium">{item.name}</div>
+                      <div className="truncate text-[10.5px] faint">{item.source}</div>
+                    </div>
+                    {added ? (
+                      <span className="shrink-0 text-[11px] faint">已添加</span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm shrink-0"
+                        disabled={Boolean(quickAdding)}
+                        onClick={() => void quickAdd(item)}
+                      >
+                        {quickAdding === item.providerId ? <Spinner size={12} /> : <Zap size={12} />}
+                        一键添加
+                      </button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        ) : null}
+        <div className="rounded-lg border px-3 py-2" style={{ borderColor: 'var(--border)', background: 'var(--surface-2)' }}>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <Badge tone={preset.stability === 'experimental' ? 'warn' : preset.stability === 'manual' ? 'default' : 'accent'}>
+                {STABILITY_LABELS[preset.stability]}
+              </Badge>
+              <Badge>{CATEGORY_LABELS[preset.category]}</Badge>
+            </div>
             {preset.docsUrl ? (
-              <button
-                type="button"
-                className="btn btn-ghost h-6 px-1.5 text-[11px]"
-                onClick={() => services.openExternal(preset.docsUrl!)}
-              >
+              <button type="button" className="btn btn-ghost h-6 px-1.5 text-[11px]" onClick={() => services.openExternal(preset.docsUrl!)}>
                 接口文档 <ExternalLink size={11} />
               </button>
             ) : null}
           </div>
-          {preset.notes ? <div className="mt-2 text-[11px] muted">{preset.notes}</div> : null}
+          {preset.notes ? <div className="mt-1.5 text-[11px] leading-relaxed muted">{preset.notes}</div> : null}
         </div>
 
         <div className="grid gap-3 sm:grid-cols-2">
@@ -236,6 +328,21 @@ export function AccountModal({
 
         {preset.auth.length > 0 ? (
           <div className="space-y-3">
+            {AUTO_MODE_DESCRIPTION[providerId] ? (
+              <div className="rounded-lg border px-3 py-2.5 text-[11px]" style={{ borderColor: 'var(--border)', background: 'var(--surface-muted, transparent)' }}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium">自动模式：全部留空即可（推荐）</span>
+                  {account && (account.hasAuth || clearAuth) ? (
+                    clearAuth ? (
+                      <span className="text-[11px] muted">保存时将清空旧 Token <button type="button" className="inline-link ml-1" onClick={() => setClearAuth(false)}>撤销</button></span>
+                    ) : (
+                      <button type="button" className="btn btn-ghost h-6 px-2 text-[11px]" onClick={() => { setClearAuth(true); setAuth({}) }}>清空旧 Token 切回自动</button>
+                    )
+                  ) : null}
+                </div>
+                <div className="mt-1 muted">{AUTO_MODE_DESCRIPTION[providerId]}</div>
+              </div>
+            ) : null}
             {preset.auth.map((field) => (
               <Field key={field.key} label={`${field.label}${field.required ? '' : '（可选）'}`} hint={field.help}>
                 <input
@@ -244,7 +351,7 @@ export function AccountModal({
                   autoComplete="new-password"
                   value={auth[field.key] ?? ''}
                   placeholder={
-                    account?.authMasked?.[field.key]
+                    account?.authMasked?.[field.key] && !clearAuth
                       ? `${account.authMasked[field.key]}（已配置，留空不修改）`
                       : field.placeholder
                   }
@@ -414,42 +521,54 @@ export function AccountModal({
           </div>
         ) : null}
 
-        {!isManual ? (
-          <div className="space-y-3">
-            {!isCustom ? (
-              <Field
-                label={`Base URL${preset.baseUrlRequired ? '（必填）' : '（可选）'}`}
-                hint="留空使用预设地址；MiniMax 国际站等可在这里覆盖"
-              >
-                <input className="input" value={baseUrl} placeholder={preset.baseUrl || 'https://...'} onChange={(event) => setBaseUrl(event.target.value)} />
-              </Field>
-            ) : null}
-            <button
-              type="button"
-              className="flex items-center gap-1 text-[12px] font-medium"
-              style={{ color: 'var(--text-muted)' }}
-              onClick={() => setShowAdvanced((value) => !value)}
-            >
-              高级设置
-              <ChevronDown size={14} style={{ transform: showAdvanced ? 'rotate(180deg)' : 'none', transition: 'transform .15s' }} />
-            </button>
-            {showAdvanced ? (
-              <div className="grid gap-3 sm:grid-cols-2">
-                {preset.quotaPerUnit || providerId === 'newapi' ? (
-                  <Field label="quotaPerUnit" hint="New API / One API 默认 500000（50 万 quota = 1 美元）">
-                    <input className="input" type="number" value={quotaPerUnit} placeholder={String(preset.quotaPerUnit ?? 500000)} onChange={(event) => setQuotaPerUnit(event.target.value)} />
-                  </Field>
-                ) : null}
-                <Field label="余额低于多少告警" hint="按账户原币种，留空使用全局设置">
-                  <input className="input" type="number" step="0.01" value={balanceBelow} onChange={(event) => setBalanceBelow(event.target.value)} />
-                </Field>
-                <Field label="套餐剩余低于 % 告警" hint="留空使用全局设置；卡片颜色在「设置 → 额度颜色」中配置">
-                  <input className="input" type="number" min={0} max={100} value={remainingBelow} onChange={(event) => setRemainingBelow(event.target.value)} />
-                </Field>
-              </div>
-            ) : null}
-          </div>
+        {preset.baseUrlRequired && !isManual && !isCustom ? (
+          <Field label={`${preset.baseUrlRequired ? 'Base URL（必填）' : 'Base URL'}`}>
+            <input className="input" value={baseUrl} placeholder={preset.baseUrl || 'https://...'} onChange={(event) => setBaseUrl(event.target.value)} />
+          </Field>
         ) : null}
+
+        <div className="border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+          <button
+            type="button"
+            className="flex w-full items-center justify-between text-[12px] font-medium"
+            style={{ color: 'var(--text-muted)' }}
+            aria-expanded={showAdvanced}
+            onClick={() => setShowAdvanced((value) => !value)}
+          >
+            <span className="flex items-center gap-1">
+              高级选项
+              <ChevronDown size={14} style={{ transform: showAdvanced ? 'rotate(180deg)' : 'none', transition: 'transform .15s' }} />
+            </span>
+            <span className="text-[11px] font-normal faint">到期时间{!isManual && !isCustom && !preset.baseUrlRequired ? '、接口地址' : ''}、告警阈值</span>
+          </button>
+          {showAdvanced ? (
+            <div className="mt-3 space-y-3">
+              <Field label="套餐到期 / 续费时间" hint="用于到期倒计时与到期提醒告警；留空不提醒">
+                <input className="input" type="datetime-local" value={planExpiresInput} onChange={(event) => setPlanExpiresInput(event.target.value)} />
+              </Field>
+              {!isManual && !isCustom && !preset.baseUrlRequired ? (
+                <Field label="Base URL" hint="留空使用预设地址；MiniMax 国际站等可在这里覆盖">
+                  <input className="input" value={baseUrl} placeholder={preset.baseUrl || 'https://...'} onChange={(event) => setBaseUrl(event.target.value)} />
+                </Field>
+              ) : null}
+              {!isManual && !isCustom ? (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {preset.quotaPerUnit || providerId === 'newapi' ? (
+                    <Field label="quotaPerUnit" hint="New API / One API 默认 500000（50 万 quota = 1 美元）">
+                      <input className="input" type="number" value={quotaPerUnit} placeholder={String(preset.quotaPerUnit ?? 500000)} onChange={(event) => setQuotaPerUnit(event.target.value)} />
+                    </Field>
+                  ) : null}
+                  <Field label="余额低于多少告警" hint="按账户原币种，留空使用全局设置">
+                    <input className="input" type="number" step="0.01" value={balanceBelow} onChange={(event) => setBalanceBelow(event.target.value)} />
+                  </Field>
+                  <Field label="套餐剩余低于 % 告警" hint="留空使用全局设置；卡片颜色在「设置 → 额度颜色」中配置">
+                    <input className="input" type="number" min={0} max={100} value={remainingBelow} onChange={(event) => setRemainingBelow(event.target.value)} />
+                  </Field>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
 
         {error ? (
           <div

@@ -3,9 +3,12 @@ import { readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { AppError } from '../errors'
+import { VERSION } from '../storage/defaults'
 import type { QuotaWindow } from '../types'
 import { toIsoTimestamp, toNumber } from '../util/json'
 import { jsonRequest } from './http'
+import { readDesktopKimiAccessTokens, readLocalKimiCliToken } from './kimi-local'
+import { readLocalClaudeToken, readLocalCodexAuth, readLocalCopilotToken, readLocalOpenCodeGoToken } from './local-auth'
 import { baseUrlOf, requireAuth, type AdapterContext, type SnapshotDraft } from './types'
 
 function toWindow(input: {
@@ -211,18 +214,34 @@ export async function minimaxPlan(ctx: AdapterContext): Promise<SnapshotDraft> {
 }
 
 export async function claudePlan(ctx: AdapterContext): Promise<SnapshotDraft> {
-  const token = requireAuth(ctx, 'oauthToken', 'OAuth Access Token')
+  const manualToken = ctx.account.auth.oauthToken?.trim()
+  const local = manualToken ? undefined : readLocalClaudeToken()
+  const token = manualToken || local?.oauthToken
+  if (!token) {
+    throw new AppError(
+      'auth',
+      '未找到 Claude OAuth Token：请在本机运行 claude 登录 Claude Code（会自动读取 ~/.claude/.credentials.json）后刷新；注意 claude setup-token 令牌缺少 user:profile 权限，不能查询订阅额度。',
+    )
+  }
   const base = baseUrlOf(ctx, 'https://api.anthropic.com')
-  const { data } = await jsonRequest<Record<string, any>>(ctx.fetch, {
-    url: `${base}/api/oauth/usage`,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'anthropic-beta': 'oauth-2025-04-20',
-      'anthropic-version': '2023-06-01',
-    },
-    timeoutMs: ctx.timeoutMs,
-    signal: ctx.signal,
-  })
+  let data: Record<string, any>
+  try {
+    ;({ data } = await jsonRequest<Record<string, any>>(ctx.fetch, {
+      url: `${base}/api/oauth/usage`,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'anthropic-beta': 'oauth-2025-04-20',
+        'anthropic-version': '2023-06-01',
+      },
+      timeoutMs: ctx.timeoutMs,
+      signal: ctx.signal,
+    }))
+  } catch (error) {
+    if (!manualToken && error instanceof AppError && (error.code === 'auth' || /401|403/.test(error.message))) {
+      throw new AppError('auth', '本机 Claude Code 登录态已过期或被拒绝：请在终端运行 claude 重新登录后再刷新（TokenPanel 不会代刷或改写 Claude 凭证）。')
+    }
+    throw error
+  }
   const make = (key: string, label: string, row: any): QuotaWindow | null => {
     if (!row || typeof row !== 'object') return null
     return toWindow({
@@ -243,19 +262,40 @@ export async function claudePlan(ctx: AdapterContext): Promise<SnapshotDraft> {
 }
 
 export async function codexPlan(ctx: AdapterContext): Promise<SnapshotDraft> {
-  const token = requireAuth(ctx, 'oauthToken', 'OAuth Access Token')
-  const accountId = requireAuth(ctx, 'accountId', 'Account ID')
+  let token: string | undefined = ctx.account.auth.oauthToken?.trim()
+  let accountId: string | undefined = ctx.account.auth.accountId?.trim()
+  if (!token || !accountId) {
+    const local = readLocalCodexAuth()
+    if (local) {
+      token = token || local.oauthToken
+      accountId = accountId || local.accountId
+    }
+  }
+  if (!token) {
+    throw new AppError(
+      'auth',
+      '未找到 Codex 登录态：请先在终端运行 codex login（选择 ChatGPT 账号登录），完成后直接刷新即可自动读取 ~/.codex/auth.json；也可手动填写 OAuth Token。',
+    )
+  }
   const base = baseUrlOf(ctx, 'https://chatgpt.com')
-  const { data } = await jsonRequest<Record<string, any>>(ctx.fetch, {
-    url: `${base}/backend-api/wham/usage`,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'ChatGPT-Account-Id': accountId,
-      Accept: 'application/json',
-    },
-    timeoutMs: ctx.timeoutMs,
-    signal: ctx.signal,
-  })
+  let data: Record<string, any>
+  try {
+    ;({ data } = await jsonRequest<Record<string, any>>(ctx.fetch, {
+      url: `${base}/backend-api/wham/usage`,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(accountId ? { 'ChatGPT-Account-Id': accountId } : {}),
+        Accept: 'application/json',
+      },
+      timeoutMs: ctx.timeoutMs,
+      signal: ctx.signal,
+    }))
+  } catch (error) {
+    if (!ctx.account.auth.oauthToken?.trim() && error instanceof AppError && (error.code === 'auth' || /401|403/.test(error.message))) {
+      throw new AppError('auth', '本机 Codex 登录态已过期或被拒绝：请在终端运行 codex login 重新登录后再刷新（TokenPanel 不会代刷或改写 auth.json）。')
+    }
+    throw error
+  }
   const labelFor = (seconds: number | null): string => {
     if (seconds === 18_000) return '5 小时'
     if (seconds === 604_800) return '7 天'
@@ -303,7 +343,7 @@ function kimiIdentityHeaders(accountId: string): Record<string, string> {
   }
   const ascii = (value: string) => value.replace(/[^\x20-\x7E]/g, '').trim() || 'unknown'
   return {
-    'User-Agent': 'TokenPanel/0.1',
+    'User-Agent': `TokenPanel/${VERSION}`,
     'X-Msh-Platform': 'kimi_code_cli',
     'X-Msh-Version': '0.1.0',
     'X-Msh-Device-Name': ascii(os.hostname()),
@@ -313,11 +353,242 @@ function kimiIdentityHeaders(accountId: string): Record<string, string> {
   }
 }
 
+/** 支持粘贴整段 Cookie（含 kimi-auth=...）或裸 JWT / kimi-auth: xxx。 */
+function extractKimiWebToken(raw: string): string {
+  const cleaned = raw.trim().replace(/^['"]|['"]$/g, '')
+  const fromCookie = cleaned.match(/kimi-auth=([A-Za-z0-9._\-+=/]+)/i)?.[1] ?? cleaned.match(/kimi-auth:\s*([A-Za-z0-9._\-+=/]+)/i)?.[1]
+  const candidate = fromCookie ?? cleaned.replace(/^Bearer\s+/i, '').trim()
+  if (!candidate || candidate.length < 20) {
+    throw new AppError('auth', 'Kimi 网页 Token 格式不正确：请复制 kimi.com 的 kimi-auth Cookie 值（JWT）')
+  }
+  return candidate
+}
+
+function decodeKimiJwtPayload(jwt: string): Record<string, unknown> {
+  try {
+    const part = jwt.split('.')[1]
+    if (!part) return {}
+    return JSON.parse(Buffer.from(part.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')) as Record<string, unknown>
+  } catch {
+    return {}
+  }
+}
+
+function kimiWindowFromDetail(key: string, label: string, detail: any): QuotaWindow | null {
+  if (!detail || typeof detail !== 'object') return null
+  const limit = toNumber(detail.limit)
+  if (limit === null || limit <= 0) return null
+  const remaining = toNumber(detail.remaining)
+  const used = toNumber(detail.used) ?? Math.max(0, limit - (remaining ?? limit))
+  const usedPct = Math.min(100, Math.max(0, (used / limit) * 100))
+  return {
+    key,
+    label,
+    usedPct,
+    remainingPct: 100 - usedPct,
+    resetsAt: toIsoTimestamp(detail.resetTime ?? detail.reset_at ?? detail.resetAt ?? detail.reset_time),
+  }
+}
+
+function kimiWindowLabel(duration: unknown, timeUnit: unknown): string {
+  let value = toNumber(duration)
+  if (value === null || typeof timeUnit !== 'string') return '窗口'
+  let unit = timeUnit.toLowerCase().replace(/^time_unit_/, '').replace(/s$/, '')
+  if (unit === 'minute' && value >= 60 && value % 60 === 0) {
+    value /= 60
+    unit = 'hour'
+  }
+  if (unit === 'hour') return `${value} 小时`
+  if (unit === 'day') return value === 7 ? '每周' : `${value} 天`
+  if (unit === 'week') return '每周'
+  if (unit === 'month') return '每月'
+  return `${value} ${unit}`
+}
+
+/**
+ * 用网页登录态 kimi-auth 查 Kimi 会员额度（不需要 Code API Key）：
+ * - GetUsages(FEATURE_CODING)：Code 周额度与 5h 频限窗口（若套餐含 Code 权益）；
+ * - GetSubscriptionStats：subscriptionBalance.amountUsedRatio 给出会员月度共享池（Go 最低档没有 Code 池也能拿到）；
+ * - GetSubscription：当前生效套餐名。
+ */
+async function fetchKimiWebPlan(ctx: AdapterContext, rawToken: string): Promise<SnapshotDraft> {
+  const token = extractKimiWebToken(rawToken)
+  const apiBase = baseUrlOf(ctx, 'https://api.kimi.com')
+  const isIntl = /\.kimi\.ai(?::|\/|$)/i.test(apiBase)
+  const webBase = isIntl ? 'https://www.kimi.ai' : 'https://www.kimi.com'
+  const payload = decodeKimiJwtPayload(token)
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${token}`,
+    Cookie: `kimi-auth=${token}`,
+    Origin: webBase,
+    Referer: `${webBase}/code/console`,
+    Accept: '*/*',
+    'Accept-Language': 'zh-CN,zh;q=0.9',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36',
+    'connect-protocol-version': '1',
+    'x-language': 'zh-CN',
+    'x-msh-platform': 'web',
+    'r-timezone': tz,
+    ...(typeof payload.device_id === 'string' ? { 'x-msh-device-id': payload.device_id } : {}),
+    ...(typeof payload.ssid === 'string' ? { 'x-msh-session-id': payload.ssid } : {}),
+    ...(typeof payload.sub === 'string' ? { 'x-traffic-id': payload.sub } : {}),
+  }
+  const post = (endpoint: string, body: Record<string, unknown>) =>
+    jsonRequest<Record<string, any>>(ctx.fetch, {
+      url: `${webBase}/apiv2/${endpoint}`,
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      timeoutMs: Math.min(ctx.timeoutMs || 12_000, 8_000),
+      retry: 0,
+      signal: ctx.signal,
+    }).then((res) => res.data)
+
+  const [codingRes, statsRes, planRes] = await Promise.allSettled([
+    post('kimi.gateway.billing.v1.BillingService/GetUsages', { scope: ['FEATURE_CODING'] }),
+    post('kimi.gateway.membership.v2.MembershipService/GetSubscriptionStats', {}),
+    post('kimi.gateway.membership.v2.MembershipService/GetSubscription', {}),
+  ])
+
+  const windows: QuotaWindow[] = []
+  const addWindow = (win: QuotaWindow | null) => {
+    if (win && !windows.some((item) => item.key === win.key)) windows.push(win)
+  }
+
+  if (codingRes.status === 'fulfilled') {
+    const usages = Array.isArray(codingRes.value?.usages) ? codingRes.value.usages : []
+    const coding = usages.find((item: any) => item?.scope === 'FEATURE_CODING') ?? usages[0]
+    if (coding) {
+      addWindow(kimiWindowFromDetail('week', '每周', coding.detail))
+      const limits = Array.isArray(coding.limits) ? coding.limits : []
+      limits.forEach((limit: any, index: number) => {
+        const label = kimiWindowLabel(limit?.window?.duration, limit?.window?.timeUnit)
+        addWindow(kimiWindowFromDetail(`limit:${index}`, label, limit?.detail))
+      })
+    }
+  }
+
+  // 月度共享池多来源兜底：GetSubscriptionStats.subscriptionBalance → GetSubscription.balances → GetUsages.totalQuota。
+  const planData = planRes.status === 'fulfilled' ? planRes.value ?? {} : {}
+  const sub = planData.subscription
+  const subExpire = toIsoTimestamp(sub?.currentEndTime) ?? toIsoTimestamp(sub?.nextBillingTime)
+  let monthlyWindow: QuotaWindow | undefined
+
+  const balanceFromStats = statsRes.status === 'fulfilled' ? statsRes.value?.subscriptionBalance : undefined
+  const balanceFromPlan = Array.isArray(planData.balances)
+    ? planData.balances.find((item: any) => (item?.feature == null || item.feature === 'FEATURE_OMNI') && (item?.type == null || item.type === 'SUBSCRIPTION'))
+    : undefined
+  for (const candidate of [balanceFromStats, balanceFromPlan]) {
+    const ratio = toNumber(candidate?.amountUsedRatio)
+    if (
+      (candidate?.feature == null || candidate.feature === 'FEATURE_OMNI') &&
+      (candidate?.type == null || candidate.type === 'SUBSCRIPTION') &&
+      ratio !== null &&
+      Number.isFinite(ratio)
+    ) {
+      const usedPct = Math.min(100, Math.max(0, ratio * 100))
+      monthlyWindow = {
+        key: 'monthly',
+        label: '每月（共享）',
+        usedPct,
+        remainingPct: 100 - usedPct,
+        resetsAt: toIsoTimestamp(candidate?.expireTime) ?? subExpire,
+      }
+      break
+    }
+  }
+  if (!monthlyWindow && codingRes.status === 'fulfilled') {
+    const totalQuota = codingRes.value?.totalQuota
+    const limit = toNumber(totalQuota?.limit)
+    const used = toNumber(totalQuota?.used)
+    const remaining = toNumber(totalQuota?.remaining)
+    if (limit !== null && limit > 0 && (used !== null || remaining !== null)) {
+      const usedPct = Math.min(100, Math.max(0, used !== null ? (used / limit) * 100 : limit - (remaining ?? limit)))
+      monthlyWindow = { key: 'monthly', label: '每月（共享）', usedPct, remainingPct: 100 - usedPct, resetsAt: subExpire }
+    }
+  }
+  if (monthlyWindow) windows.push(monthlyWindow)
+
+  if (statsRes.status === 'fulfilled') {
+    const codeWeek = statsRes.value?.ratelimitCode7d
+    const weekRatio = toNumber(codeWeek?.ratio)
+    if (codeWeek?.enabled !== false && weekRatio !== null && Number.isFinite(weekRatio)) {
+      const usedPct = Math.min(100, Math.max(0, weekRatio * 100))
+      const resetsAt = toIsoTimestamp(codeWeek.resetTime)
+      const dup = windows.find(
+        (item) =>
+          item.label === '每周' &&
+          Math.abs((item.remainingPct ?? 0) - (100 - usedPct)) <= 1 &&
+          item.resetsAt !== undefined &&
+          resetsAt !== undefined &&
+          Math.abs(item.resetsAt - resetsAt) <= 5 * 60_000,
+      )
+      if (!dup) windows.push({ key: 'code-7d', label: 'Code 7 天', usedPct, remainingPct: 100 - usedPct, resetsAt })
+    }
+  }
+
+  let planTitle: string | undefined
+  const title = typeof sub?.goods?.title === 'string' ? sub.goods.title.trim() : ''
+  if (title && (sub?.active === true || sub?.status === 'SUBSCRIPTION_STATUS_ACTIVE')) planTitle = title
+
+  if (windows.length === 0) {
+    const authFailed = [codingRes, statsRes, planRes].some(
+      (item) => item.status === 'rejected' && item.reason instanceof AppError && item.reason.code === 'auth',
+    )
+    if (authFailed) throw new AppError('auth', 'Kimi 网页登录态（kimi-auth / 桌面版 Token）无效或已过期，请保持 Kimi 桌面版在线或重新登录 kimi.com 后重试')
+    const firstErr = [codingRes, statsRes].find((item) => item.status === 'rejected') as PromiseRejectedResult | undefined
+    if (firstErr) throw firstErr.reason instanceof Error ? firstErr.reason : new AppError('upstream', String(firstErr.reason))
+    throw new AppError('upstream', '未在网页接口中解析到 Kimi 会员或 Code 额度窗口')
+  }
+
+  return planDone(windows, { interface: '网页会员接口', ...(subExpire ? { planExpiresAt: subExpire } : {}) }, planTitle)
+}
+
 export async function kimiCodePlan(ctx: AdapterContext): Promise<SnapshotDraft> {
   const apiKey = ctx.account.auth.apiKey?.trim()
   const cliToken = ctx.account.auth.accessToken?.trim()
-  const token = apiKey || cliToken
-  if (!token) throw new AppError('auth', '请填写 Kimi Code API Key 或 CLI Access Token')
+  const webToken = ctx.account.auth.webToken?.trim()
+
+  if (apiKey || cliToken) {
+    const draft = await fetchKimiCodeApiUsage(ctx, apiKey || cliToken!, Boolean(apiKey))
+    // 可选：用户同时填了网页 Token 时，补齐 API 未返回的会员月度共享池与到期时间。
+    if (webToken) {
+      try {
+        const webDraft = await fetchKimiWebPlan(ctx, webToken)
+        const monthly = webDraft.windows?.find((item) => item.label === '每月（共享）' || item.label === '每月')
+        const windows = [...(draft.windows ?? [])]
+        if (monthly && !windows.some((item) => item.label === '每月（共享）' || item.label === '每月')) windows.push(monthly)
+        return { ...draft, windows, extras: { ...(draft.extras ?? {}), ...(webDraft.extras?.planExpiresAt ? { planExpiresAt: webDraft.extras.planExpiresAt } : {}) } }
+      } catch {
+        // 网页增强失败不影响 Code API 结果
+      }
+    }
+    return draft
+  }
+
+  if (webToken) return fetchKimiWebPlan(ctx, webToken)
+
+  // 三种都未填：优先自动只读读取本机 Kimi 桌面版最新 access token（走网页会员接口，Go 最低档也能用），其次 Kimi CLI 登录态。
+  const desktopTokens = readDesktopKimiAccessTokens()
+  for (const candidate of desktopTokens.slice(0, 3)) {
+    try {
+      return await fetchKimiWebPlan(ctx, candidate)
+    } catch {
+      // 过期竞争时尝试下一份候选 token
+    }
+  }
+  const localToken = readLocalKimiCliToken()
+  if (localToken) return fetchKimiCodeApiUsage(ctx, localToken, false)
+  throw new AppError(
+    'auth',
+    '自动模式未找到有效的 Kimi 桌面版 / Kimi CLI 登录态：请打开并登录 Kimi 桌面版后点刷新（会自动读取桌面版最新登录 token，无需 API Key）；或在网页登录 kimi.com 后填「Kimi 网页 kimi-auth Token」。',
+  )
+}
+
+async function fetchKimiCodeApiUsage(ctx: AdapterContext, token: string, isApiKey: boolean): Promise<SnapshotDraft> {
+  const apiKey = isApiKey ? token : undefined
   const base = baseUrlOf(ctx, 'https://api.kimi.com')
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
@@ -332,35 +603,10 @@ export async function kimiCodePlan(ctx: AdapterContext): Promise<SnapshotDraft> 
     signal: ctx.signal,
   })
   const windowFrom = (key: string, label: string, detail: any): QuotaWindow | null => {
-    if (!detail || typeof detail !== 'object') return null
-    const limit = toNumber(detail.limit)
-    if (limit === null || limit <= 0) return null
-    const remaining = toNumber(detail.remaining)
-    const used = toNumber(detail.used) ?? Math.max(0, limit - (remaining ?? limit))
-    const usedPct = Math.min(100, Math.max(0, (used / limit) * 100))
-    // Kimi 没有公开 limit/remaining 的单位，100/80 更像额度刻度而不是请求次数，只展示百分比。
-    return {
-      key,
-      label,
-      usedPct,
-      remainingPct: 100 - usedPct,
-      resetsAt: toIsoTimestamp(detail.resetTime ?? detail.reset_at ?? detail.resetAt ?? detail.reset_time),
-    }
+    // 只保留原有接口注释说明：Kimi 未公开 limit/remaining 单位，只展示百分比。
+    return kimiWindowFromDetail(key, label, detail)
   }
-  const labelFor = (duration: unknown, timeUnit: unknown): string => {
-    let value = toNumber(duration)
-    if (value === null || typeof timeUnit !== 'string') return '窗口'
-    let unit = timeUnit.toLowerCase().replace(/^time_unit_/, '').replace(/s$/, '')
-    if (unit === 'minute' && value >= 60 && value % 60 === 0) {
-      value /= 60
-      unit = 'hour'
-    }
-    if (unit === 'hour') return `${value} 小时`
-    if (unit === 'day') return value === 7 ? '每周' : `${value} 天`
-    if (unit === 'week') return '每周'
-    if (unit === 'month') return '每月'
-    return `${value} ${unit}`
-  }
+  const labelFor = kimiWindowLabel
   const windows: QuotaWindow[] = []
   const weekly = windowFrom('week', '每周', data.usage)
   if (weekly) windows.push(weekly)
@@ -446,7 +692,21 @@ function goField(data: Record<string, any>, aliases: string[], fields: string[])
 }
 
 export async function openCodeGoPlan(ctx: AdapterContext): Promise<SnapshotDraft> {
-  const key = requireAuth(ctx, 'apiKey', 'API Key')
+  const manualKey = ctx.account.auth.apiKey?.trim()
+  let key: string | undefined = manualKey
+  if (!key) {
+    try {
+      key = await readLocalOpenCodeGoToken()
+    } catch (error) {
+      throw new AppError('auth', `${error instanceof Error ? error.message : String(error)}（也可在下方手动填写 OpenCode Console API Key）`)
+    }
+  }
+  if (!key) {
+    throw new AppError(
+      'auth',
+      '未找到 OpenCode Go 凭证：请在本机用 opencode 登录 OpenCode / Go 订阅（会自动读取本地登录态）后刷新，或手动填写 Console API Key。',
+    )
+  }
   const base = baseUrlOf(ctx, 'https://opencode.ai')
   let data: Record<string, any>
   try {
@@ -459,7 +719,10 @@ export async function openCodeGoPlan(ctx: AdapterContext): Promise<SnapshotDraft
     data = response.data
   } catch (error) {
     if (error instanceof AppError && error.code === 'auth') {
-      throw new AppError('auth', 'Key 被拒绝：请用 OpenCode Console 里 Go 订阅的 API Key', 401, error.detail)
+      const message = manualKey
+        ? 'Key 被拒绝：请用 OpenCode Console 里 Go 订阅的 API Key'
+        : '本机 OpenCode 登录凭证被拒绝：请在终端运行 opencode 重新登录后再刷新（不会自动改写 OpenCode 凭证）'
+      throw new AppError('auth', message, 401, error.detail)
     }
     throw error
   }
@@ -490,4 +753,76 @@ export async function openCodeGoPlan(ctx: AdapterContext): Promise<SnapshotDraft
   const planRaw = data.plan ?? data.planType ?? data.plan_type ?? data.tier ?? data.subscription?.plan
   const planLabel = typeof planRaw === 'string' && planRaw.trim() ? planRaw.trim() : undefined
   return planDone(windows, undefined, planLabel)
+}
+
+
+/** GitHub Copilot 内部订阅额度接口（与 CodexBar 同一套请求头与 token 头格式）。 */
+export async function copilotPlan(ctx: AdapterContext): Promise<SnapshotDraft> {
+  const manualToken = ctx.account.auth.oauthToken?.trim()
+  const token = manualToken || (await readLocalCopilotToken())
+  if (!token) {
+    throw new AppError(
+      'auth',
+      '未找到 GitHub Token：请先在终端运行 gh auth login 登录 GitHub CLI，完成后直接刷新即可自动读取本机登录 token；也可手动填入 GitHub Token。',
+    )
+  }
+  const base = baseUrlOf(ctx, 'https://api.github.com')
+  let data: Record<string, any>
+  try {
+    ;({ data } = await jsonRequest<Record<string, any>>(ctx.fetch, {
+      url: `${base}/copilot_internal/user`,
+      headers: {
+        Authorization: `token ${token}`,
+        Accept: 'application/json',
+        'Editor-Version': 'vscode/1.96.2',
+        'Editor-Plugin-Version': 'copilot-chat/0.26.7',
+        'User-Agent': 'GitHubCopilotChat/0.26.7',
+        'X-Github-Api-Version': '2025-04-01',
+      },
+      timeoutMs: ctx.timeoutMs,
+      signal: ctx.signal,
+    }))
+  } catch (error) {
+    if (error instanceof AppError && error.code === 'auth') {
+      throw new AppError('auth', 'GitHub Token 被 Copilot 接口拒绝：请确认 Token 有效且所属账号有 Copilot 订阅，或运行 gh auth login 重新登录。', 401, error.detail)
+    }
+    throw error
+  }
+
+  const accessType = typeof data.access_type_sku === 'string' ? data.access_type_sku : undefined
+  if (accessType === 'subscription_ended') throw new AppError('upstream', '该账号的 Copilot 订阅已结束（subscription_ended）')
+
+  const snapshots = data.quota_snapshots ?? data.quotaSnapshots ?? {}
+  const resetRaw = data.quota_reset_date ?? data.quotaResetDate
+  const resetMs = toIsoTimestamp(resetRaw)
+  const fromSnapshot = (key: string, label: string, row: any): QuotaWindow | null => {
+    if (!row || typeof row !== 'object' || row.unlimited === true) return null
+    const remaining = toNumber(row.percent_remaining ?? row.percentRemaining)
+    if (remaining === null) return null
+    return fromRemaining(key, label, remaining, resetMs)
+  }
+  const windows = [
+    fromSnapshot('premium', '高级请求（月）', snapshots.premium_interactions ?? snapshots.premiumInteractions),
+    fromSnapshot('chat', 'Chat（月）', snapshots.chat),
+  ].filter((window): window is QuotaWindow => window !== null)
+
+  if (windows.length === 0) {
+    if (accessType === 'no_access' || !accessType) {
+      throw new AppError(
+        'auth',
+        `该 GitHub 账号当前没有可用的 Copilot 订阅额度（access_type_sku: ${accessType ?? '未返回'}）：请确认 gh auth login 登录的是开通了 Copilot Pro / Pro+ 的账号（订阅席位已激活）。`,
+      )
+    }
+    throw new AppError('upstream', '未返回 Copilot 高级请求 / Chat 额度窗口，接口字段可能已变更或订阅未含月度额度')
+  }
+
+  const rawPlan = typeof data.copilot_plan === 'string' ? data.copilot_plan : typeof data.copilotPlan === 'string' ? data.copilotPlan : undefined
+  const planLabel = rawPlan
+    ? rawPlan
+        .split(/[_\s]+/)
+        .filter(Boolean)
+        .map((word) => word[0].toUpperCase() + word.slice(1))
+        .join(' ')
+    : undefined
+  return planDone(windows, { interface: 'copilot_internal/user' }, planLabel)
 }

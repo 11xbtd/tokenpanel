@@ -56,6 +56,14 @@ export interface CustomHttpConfig {
   planLabelPath?: string
 }
 
+export interface LimitHitOverride {
+  at: number
+  resetsAt?: number
+  reason?: string
+  /** 由 429 等限流响应自动识别产生；下一次刷新成功会自动清除。 */
+  auto?: boolean
+}
+
 export interface AccountOptions {
   baseUrl?: string
   quotaPerUnit?: number
@@ -63,6 +71,12 @@ export interface AccountOptions {
   manualBalance?: { amount: number; currency: Currency }
   manualPlan?: ManualPlanConfig
   custom?: CustomHttpConfig
+  /** 套餐到期/续费日（可选，手动登记或接口返回）。 */
+  planExpiresAt?: number
+  /** 手动标记已撞墙限流：覆盖展示为不可用，到重置时间自动失效。 */
+  limitHit?: LimitHitOverride
+  /** 用于区分同一预设下的多账户（邮箱/工作区别名，仅展示与辅助归属）。 */
+  accountTag?: string
   thresholds?: {
     balanceBelow?: number
     remainingBelowPct?: number
@@ -85,6 +99,8 @@ export interface AccountInput {
   label?: string
   enabled?: boolean
   auth?: Record<string, string>
+  /** 为 true 时不沿用已保存的旧密钥（用于清空凭证切回自动模式）。 */
+  clearAuth?: boolean
   options?: AccountOptions
 }
 
@@ -102,7 +118,13 @@ export interface QuotaWindow {
   usedPct?: number
   remainingPct?: number
   resetsAt?: number
+  /** 本次接口漏给重置时间，沿用了上一有效快照的值。 */
+  carriedReset?: boolean
+  /** 滑动窗口（周期随当前时间前移），不按固定重置时间归档快照。 */
+  rolling?: boolean
 }
+
+export type QuotaProvenance = 'official-api' | 'unofficial-api' | 'manual'
 
 export interface QuotaSnapshot {
   id: string
@@ -119,11 +141,13 @@ export interface QuotaSnapshot {
   error?: { code: string; message: string }
   latencyMs: number
   source: 'official' | 'unofficial' | 'manual'
+  provenance?: QuotaProvenance
   extras?: Record<string, string | number>
 }
 
 export type UsageSource = 'admin-api' | 'relay-log' | 'csv' | 'manual' | 'balance-delta' | 'local-log'
 export type BillingMode = 'api' | 'plan'
+export type UsageProvenance = 'official-bill' | 'relay-bill' | 'imported-bill' | 'local-exact' | 'manual'
 
 export interface UsageRecord {
   id: string
@@ -135,24 +159,55 @@ export interface UsageRecord {
   outputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
+  /** 缓存写入里属于 1h TTL 的部分（cacheWriteTokens 的子集，不额外相加）。 */
+  cacheWrite1hTokens?: number
   reasoningTokens: number
   costUsdMicros: number
   costEstimated: boolean
   nativeCost?: number
   nativeCurrency?: string
   source: UsageSource
+  provenance?: UsageProvenance
   externalId: string
   billingMode?: BillingMode
   clientId?: string
+  sessionId?: string
+  /** 只存项目目录 basename（不含完整磁盘路径）。 */
+  project?: string
+  requestId?: string
+  /** 官方按日桶的 UTC 日期标签（YYYY-MM-DD），避免按本地小时错位。 */
+  dayKey?: string
   ttftMs?: number
   durationMs?: number
   tokensPerSecond?: number
   meta?: Record<string, string | number>
 }
 
+/** 本机日志的规范化暂存事实（不含归属账户、不含对话正文），用于无损重建与重归属。 */
+export interface LogStagingRecord {
+  clientId: string
+  externalId: string
+  ts: number
+  model: string
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  cacheWrite1hTokens?: number
+  reasoningTokens: number
+  ttftMs?: number
+  durationMs?: number
+  tokensPerSecond?: number
+  sessionId?: string
+  project?: string
+  meta?: Record<string, string | number>
+}
+
 export interface LogSourceBinding {
   accountId?: string
   modelPattern?: string
+  /** 匹配日志厂商线索或 baseUrl（子串或正则），用于同预设多账户分流。 */
+  providerPattern?: string
 }
 
 export interface LogSourceSetting {
@@ -160,6 +215,8 @@ export interface LogSourceSetting {
   enabled: boolean
   /** 一个客户端可以同时归属到多个套餐：逐条命中带模型的绑定，其次模型规则，最后是无模型的兜底绑定。 */
   bindings: LogSourceBinding[]
+  /** 额外扫描目录（如第二套 CLAUDE_CONFIG_DIR 或 WSL 挂载路径）。 */
+  paths?: string[]
 }
 
 /** 磁盘上可能还是单绑定旧写法，读取时归一成 bindings。 */
@@ -168,6 +225,8 @@ export interface RawLogSourceSetting {
   enabled?: boolean
   accountId?: string
   modelPattern?: string
+  providerPattern?: string
+  paths?: string[]
   bindings?: LogSourceBinding[]
 }
 
@@ -222,7 +281,7 @@ export interface LedgerEntry {
   note?: string
 }
 
-export type AlertType = 'balance_low' | 'plan_low' | 'spend_high' | 'auth_error' | 'fetch_error'
+export type AlertType = 'balance_low' | 'plan_low' | 'spend_high' | 'auth_error' | 'fetch_error' | 'plan_expiring' | 'recovery'
 
 export interface AlertEvent {
   id: string
@@ -232,11 +291,14 @@ export interface AlertEvent {
   severity: 'warn' | 'danger'
   message: string
   dedupeKey: string
+  resolved?: boolean
 }
+
+export type WebhookType = 'feishu' | 'wecom' | 'generic' | 'ntfy' | 'bark' | 'telegram'
 
 export interface WebhookConfig {
   id: string
-  type: 'feishu' | 'wecom' | 'generic'
+  type: WebhookType
   url: string
   enabled: boolean
 }
@@ -244,6 +306,14 @@ export interface WebhookConfig {
 export interface QuotaColorThresholds {
   warningPct: number
   dangerPct: number
+}
+
+export interface SyncFolderSettings {
+  enabled?: boolean
+  /** 本地共享/同步文件夹路径（配合 Syncthing / OneDrive / 坚果云等目录），交换套餐本地日志计数与额度摘要，不写密钥或对话正文。 */
+  folder?: string
+  deviceId?: string
+  deviceLabel?: string
 }
 
 export interface Settings {
@@ -260,7 +330,21 @@ export interface Settings {
     balanceBelowDefault?: number
     dailySpendAbove?: number
     cooldownHours: number
+    /** 套餐到期前多少天开始提醒（0 关闭，默认 7）。 */
+    planExpiresDays?: number
+    /** 条件恢复后推送恢复通知（默认开）。 */
+    recoveryNotify?: boolean
+    /** 余量告警恢复的迟滞百分点，避免在阈值附近抖动（默认 5）。 */
+    hysteresisPct?: number
+    /** 非鉴权类刷新连续失败多少次才告警（默认 2，auth 错误 1 次即报）。 */
+    failureThreshold?: number
   }
+  /** 重叠计量策略：prefer-authoritative 时，同一天已有官方/中转账单的按量账户不再叠加本机按量日志。 */
+  overlapPolicy?: 'combine' | 'prefer-authoritative'
+  /** 模型名归一别名（原始名 -> 规范名，键支持结尾 `*` 前缀匹配）。 */
+  modelAliases?: Record<string, string>
+  /** 同步到外部设备时携带的附加信息。 */
+  deviceSync?: SyncFolderSettings
   webhooks: WebhookConfig[]
   logSources: LogSourceSetting[]
   /** 看板卡片的展示顺序（账户 id）；未列出的账户按创建顺序排在后面。 */
@@ -275,6 +359,15 @@ export interface SyncState {
   code?: string
   message?: string
   lastUsageSyncAt?: number
+}
+
+/** 本机可自动读取登录 Token 的订阅候选（绝不携带 token 值本身）。 */
+export interface LocalSubscriptionCandidate {
+  providerId: string
+  name: string
+  available: boolean
+  source: string
+  detail?: string
 }
 
 export interface Bootstrap {
@@ -331,26 +424,82 @@ export interface QuotaDepletionForecast {
   remainingPctPerHour: number
 }
 
-/** 用「相邻快照间本机 token 增量 ÷ 百分比增量」反推出来的周额度下限。 */
+/** 用「最近一段额度上涨的区间：Δ本机 token ÷ Δ百分比」反推出来的周/月额度估算。 */
 export interface WeeklyQuotaEstimate {
   windowKey: string
   /** 窗口只覆盖某个模型时记录模型限定词，估算只计入匹配的调用。 */
   modelHint?: string
+  /** 展示用的额度名称（周额度 / 月额度 / 周期额度）。 */
+  quotaLabel?: string
   /** 当前额度已用百分比（含其他设备）。 */
   usedPct: number
   /** 当前重置周期内、本机日志记录到的 token。 */
   usedTokens: number
-  /** 真实周额度只会不低于这个值。 */
+  /** 按选中区间折算的额度总量估算。 */
   estimatedTotalTokens: number
-  /** 用于折算的最佳观测区间。 */
+  /** 代表区间（估计值接近中位数的那段）：用于折算的具体起止时间。 */
   observedFrom: number
   observedTo: number
+  /** 代表区间内的本机原始 token 总量。 */
   observedTokens: number
   observedPct: number
+  /** 本机周期内 token 占估算总额度的百分比（本机记录解释掉的额度比例）。 */
+  localTokenSharePct?: number
+  /** 本机日志能解释掉的已用百分比占比（0–100）；低于 50 说明消耗主要来自网页端/其他设备或权重差异。 */
+  localCoveragePct?: number
+  /** 选中区间的缓存读取占比（0-100），仅用于展示。 */
+  observedCacheShare: number
   /** 观测到百分比上涨、本机却没有记录的区间，可能还有其他设备在用。 */
   externalUsageDetected: boolean
   cycleStart: number
   resetsAt: number
+}
+
+export interface WindowPaceInfo {
+  key: string
+  label: string
+  remainingPct: number
+  /** 相对匀速节奏的偏差百分比：正数=消耗超前（过快），负数=慢于匀速。 */
+  pacePct?: number
+  /** 窗口早期（<10% 时间流逝）噪声较大。 */
+  early?: boolean
+  /** 按当前速率线性外推到重置时预计仍未用完的额度占比（0-100）。 */
+  projectedLeftoverPct?: number
+  hoursToReset?: number
+  resetsAt?: number
+  carriedReset?: boolean
+}
+
+export interface AccountQuotaDecision {
+  accountId: string
+  /** 当前是否可放心使用：未耗尽所有约束窗口，且未被手动标记限流。 */
+  usableNow: boolean
+  constrained: boolean
+  effectiveRemainingPct?: number
+  bindingWindowKey?: string
+  bindingWindowLabel?: string
+  /** 因限流/耗尽不可用时，预计恢复时间（取所有阻塞窗口重置时间的最晚者）。 */
+  availableAt?: number
+  pacePct?: number
+  early?: boolean
+  limitHit?: LimitHitOverride
+  windows: WindowPaceInfo[]
+}
+
+export interface PoolSuggestion {
+  accountId: string
+  label: string
+  action: 'use' | 'conserve' | 'blocked'
+  score: number
+  reason: string
+  windowKey?: string
+}
+
+export interface QuotaDecisionBoard {
+  generatedAt: number
+  accounts: Record<string, AccountQuotaDecision>
+  suggestions: PoolSuggestion[]
+  headline?: string
 }
 
 export interface AccountSummary {
@@ -375,6 +524,12 @@ export interface AccountSummary {
   quotaForecasts?: QuotaDepletionForecast[]
   /** 周窗口的额度总量估算；缺少百分比、重置时间或本机日志时缺省。 */
   weeklyQuotaEstimates?: WeeklyQuotaEstimate[]
+  /** 套餐到期/续费日（毫秒时间戳）。 */
+  planExpiresAt?: number
+  /** 套餐配额快照的数据来源与新鲜度。 */
+  quotaProvenance?: QuotaProvenance
+  quotaStale?: boolean
+  decision?: AccountQuotaDecision
   planLabel?: string
   todayUsd: number
   monthUsd: number
@@ -475,6 +630,9 @@ export interface Overview {
   /** 按模型拆分的走势（Top N + 「其他」聚合），日期轴是所选区间；套餐与按量各一套。 */
   planTrendByModel: Array<{ model: string; points: Array<{ date: string; tokens: number }> }>
   apiTrendByModel: Array<{ model: string; points: Array<{ date: string; tokens: number }> }>
+  decisions?: QuotaDecisionBoard
+  /** prefer-authoritative 重叠策略下被隐藏的本机按量日志条数与对应账户日桶数。 */
+  overlapHidden?: { records: number; accountDays: number; tokens: number }
 }
 
 export interface RecordsQuery {
@@ -505,7 +663,159 @@ export interface RefreshAccountResult {
   message?: string
   snapshots: QuotaSnapshot[]
   usageAdded: number
+  /** 已有官方/中转记录被迟到账单修正更新的条数。 */
+  usageUpdated?: number
   durationMs: number
+}
+
+export interface ProjectUsageRow {
+  project: string
+  tokens: number
+  calls: number
+  cacheRead: number
+  cacheHitRate?: number
+  ttftP50?: number
+  speedP50?: number
+  speedEstimated?: boolean
+  actualUsd: number
+  topModels: string[]
+}
+
+export interface SessionUsageRow {
+  sessionId: string
+  clientId?: string
+  project?: string
+  models: string[]
+  firstTs: number
+  lastTs: number
+  spanMs: number
+  tokens: number
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  calls: number
+  cacheHitRate?: number
+  /** 单次调用总输入（非缓存输入+缓存读写）的峰值，近似上下文峰值。 */
+  peakContextTokens?: number
+  ttftP50?: number
+  speedP50?: number
+  speedEstimated?: boolean
+}
+
+export interface PeriodStats {
+  tokens: number
+  calls: number
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  cacheHitRate: number
+  activeProjects: number
+  activeSessions: number
+  actualUsd: number
+  ttftP50?: number
+  speedP50?: number
+}
+
+export interface PeriodComparison {
+  a: { from: number; to: number; stats: PeriodStats }
+  b: { from: number; to: number; stats: PeriodStats }
+  deltaPct: { tokens?: number; calls?: number; actualUsd?: number; cacheHitRatePoint: number }
+}
+
+export interface SessionInsights {
+  from: number
+  to: number
+  projects: ProjectUsageRow[]
+  sessions: SessionUsageRow[]
+}
+
+export interface SessionTurnsResult {
+  sessionId: string
+  available: boolean
+  note?: string
+  turns: Array<{
+    ts: number
+    model: string
+    inputTokens: number
+    outputTokens: number
+    cacheReadTokens: number
+    cacheWriteTokens: number
+    ttftMs?: number
+    durationMs?: number
+  }>
+}
+
+export interface ProviderIncidentStatus {
+  key: string
+  label: string
+  indicator: 'none' | 'minor' | 'major' | 'critical' | 'unknown'
+  description?: string
+  incidents?: string[]
+  updatedAt: number
+  statusPageUrl: string
+  stale?: boolean
+  error?: string
+}
+
+export interface DeviceQuotaBrief {
+  label: string
+  providerId: string
+  balance?: number
+  currency?: string
+  remainingPct?: number
+  resetsAt?: number
+  at: number
+}
+
+/** 多设备共享的套餐本地日志条目：只含计数与计时字段，绝不包含对话正文、项目路径或密钥。 */
+export interface DeviceSharedLog {
+  /** 原记录的 externalId，用于跨同步幂等去重。 */
+  eid: string
+  /** 厂商/套餐 providerId（如 kimi-code-plan）。 */
+  pid: string
+  /** 对端套餐账户名，用于本机同厂商多账户时辅助匹配。 */
+  alabel: string
+  ts: number
+  m: string
+  i: number
+  o: number
+  cr: number
+  cw: number
+  r?: number
+  d?: number
+  t?: number
+  s?: number
+}
+
+export interface DeviceSyncPeerSummary {
+  deviceId: string
+  label: string
+  updatedAt: number
+  stale: boolean
+  source: 'local' | 'peer'
+  quotas: DeviceQuotaBrief[]
+  dailyTokens: Array<{ date: string; tokens: number }>
+  totalTokens30d: number
+  /** 该设备共享的套餐本地日志条数与 token 总量。 */
+  sharedPlanCount?: number
+  sharedPlanTokens?: number
+  /** 远端设备共享的日志中，按厂商归并到本机套餐账户的总条数。 */
+  mergedPlanCount?: number
+}
+
+export interface DeviceSyncOverview {
+  enabled: boolean
+  folder?: string
+  deviceId: string
+  deviceLabel: string
+  peers: DeviceSyncPeerSummary[]
+  errors: string[]
+  /** 本次同步新并入本机存储的远端套餐日志条数。 */
+  mergedPlanAdded?: number
+  /** 远端日志因本机缺少对应套餐账户而未并入的提示。 */
+  skippedHints?: string[]
 }
 
 export interface RefreshAllResult {
@@ -554,6 +864,7 @@ export interface ExportBundle {
   plainAccounts?: ExportAccount[]
   settings: Settings
   usage?: UsageRecord[]
+  logStaging?: LogStagingRecord[]
   snapshots?: QuotaSnapshot[]
   ledger?: LedgerEntry[]
 }

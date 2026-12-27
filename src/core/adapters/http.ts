@@ -1,4 +1,5 @@
 import { AppError } from '../errors'
+import { VERSION } from '../storage/defaults'
 import { redact } from '../util/redact'
 
 export interface JsonRequestOptions {
@@ -51,7 +52,7 @@ export async function jsonRequest<T>(fetchImpl: typeof fetch, options: JsonReque
         method,
         headers: {
           Accept: 'application/json',
-          'User-Agent': 'TokenPanel/0.1',
+          'User-Agent': `TokenPanel/${VERSION}`,
           ...options.headers,
         },
         body: options.body,

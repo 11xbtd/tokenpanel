@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Download, Plus, RefreshCw, Save, Trash2, Upload } from 'lucide-react'
-import type { CsvImportSummary, Diagnostics, Settings, WebhookConfig } from '../../core/types'
+import type { CsvImportSummary, DeviceSyncOverview, Diagnostics, Settings, WebhookConfig } from '../../core/types'
 import { DEFAULT_QUOTA_COLORS, quotaColorThresholds, validQuotaColors } from '../../core/util/quota'
 import type { PriceOverride, PriceOverridesFile } from '../../core/pricing/types'
 import { services } from '../lib/api'
@@ -31,6 +31,42 @@ function toRows(file: PriceOverridesFile): PriceRow[] {
   }))
 }
 
+function formatTokensShort(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`
+  return String(Math.round(tokens))
+}
+
+function aliasesToText(aliases?: Record<string, string>): string {
+  if (!aliases) return ''
+  return Object.entries(aliases).map(([key, value]) => `${key} = ${value}`).join('\n')
+}
+
+function textToAliases(text: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const line of text.split('\n')) {
+    const idx = line.indexOf('=')
+    if (idx < 0) continue
+    const key = line.slice(0, idx).trim()
+    const value = line.slice(idx + 1).trim()
+    if (key && value) out[key] = value
+  }
+  return out
+}
+
+function hookPlaceholder(type: WebhookConfig['type']): string {
+  switch (type) {
+    case 'ntfy':
+      return 'https://ntfy.sh/你的topic'
+    case 'bark':
+      return 'https://api.day.app/你的BarkKey/'
+    case 'telegram':
+      return 'https://api.telegram.org/bot<token>/sendMessage?chat_id=123456'
+    default:
+      return 'https://...'
+  }
+}
+
 function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
   return (
     <div>
@@ -59,6 +95,19 @@ export function SettingsPage() {
   const [importing, setImporting] = useState(false)
   const [confirmSecrets, setConfirmSecrets] = useState(false)
   const [backupBusy, setBackupBusy] = useState(false)
+  const [aliasText, setAliasText] = useState(() => aliasesToText(bootstrap.settings.modelAliases))
+  const [deviceSync, setDeviceSync] = useState<DeviceSyncOverview | null>(null)
+  const [deviceBusy, setDeviceBusy] = useState(false)
+
+  useEffect(() => {
+    setAliasText(aliasesToText(draft.modelAliases))
+  }, [draft.modelAliases])
+
+  useEffect(() => {
+    let alive = true
+    services.getDeviceSync(false).then((next) => { if (alive) setDeviceSync(next) }).catch(() => undefined)
+    return () => { alive = false }
+  }, [])
 
   const loadDiagnostics = () => {
     services.getDiagnostics().then(setDiagnostics).catch((caught) => {
@@ -80,8 +129,9 @@ export function SettingsPage() {
   const saveSettings = async () => {
     setSaving(true)
     try {
-      const next = await services.updateSettings(draft)
+      const next = await services.updateSettings({ ...draft, modelAliases: textToAliases(aliasText) })
       setDraft(next)
+      setAliasText(aliasesToText(next.modelAliases))
       await reload()
       toast.push('设置已保存', 'ok')
     } catch (caught) {
@@ -296,7 +346,7 @@ export function SettingsPage() {
                 每 12 小时自动更新
               </label>
             </Field>
-            <Field label="自动刷新周期（分钟）" hint="打开面板时按此周期判断是否跳过；手动刷新总是执行">
+            <Field label="自动刷新周期（分钟）" hint="面板保持打开时按此周期自动刷新；常驻服务（serve / headless）也在后台按此周期刷新">
               <input
                 className="input"
                 type="number"
@@ -321,7 +371,7 @@ export function SettingsPage() {
                   checked={draft.alerts.enabled}
                   onChange={(event) => setDraft({ ...draft, alerts: { ...draft.alerts, enabled: event.target.checked } })}
                 />
-                每次进入面板与刷新时评估余额、套餐与日消耗；告警不落库，只即时提示
+                每次进入面板与刷新时评估余额、套餐、到期与日消耗；横幅按当前状态现算，推送状态本地持久化
               </label>
             </Field>
             <Field label="套餐剩余低于 % 告警" hint="通知按此阈值触发；卡片的橙色、红色阈值在上方「额度颜色」中设置">
@@ -372,7 +422,7 @@ export function SettingsPage() {
                 }
               />
             </Field>
-            <Field label="告警冷却（小时）" hint="Webhook 推送去重：同一账户同一项在该时间内只推一次（进程内计数）">
+            <Field label="告警冷却（小时）" hint="Webhook 推送去重：同一账户同一项在该时间内只推一次（持久化到 alerts-state.json，重启有效）">
               <input
                 className="input"
                 type="number"
@@ -383,6 +433,46 @@ export function SettingsPage() {
                   setDraft({ ...draft, alerts: { ...draft.alerts, cooldownHours: Number(event.target.value) } })
                 }
               />
+            </Field>
+            <Field label="套餐到期提前提醒（天）" hint="在「编辑账户 → 套餐到期/续费时间」填写日期后生效；0 表示关闭">
+              <input
+                className="input"
+                type="number"
+                min={0}
+                max={90}
+                value={draft.alerts.planExpiresDays ?? 7}
+                onChange={(event) => setDraft({ ...draft, alerts: { ...draft.alerts, planExpiresDays: Number(event.target.value) } })}
+              />
+            </Field>
+            <Field label="连续失败 N 次才推送" hint="网络/限流等非鉴权错误连续失败达到此次数才推 Webhook；密钥失效（401）立即推送">
+              <input
+                className="input"
+                type="number"
+                min={1}
+                max={20}
+                value={draft.alerts.failureThreshold ?? 2}
+                onChange={(event) => setDraft({ ...draft, alerts: { ...draft.alerts, failureThreshold: Number(event.target.value) } })}
+              />
+            </Field>
+            <Field label="恢复迟滞（百分点）" hint="套餐余量需回升到阈值以上再加此数值才判定恢复，防止在阈值线附近反复报警">
+              <input
+                className="input"
+                type="number"
+                min={0}
+                max={50}
+                value={draft.alerts.hysteresisPct ?? 5}
+                onChange={(event) => setDraft({ ...draft, alerts: { ...draft.alerts, hysteresisPct: Number(event.target.value) } })}
+              />
+            </Field>
+            <Field label="恢复时发送通知">
+              <label className="flex h-[34px] items-center gap-2 text-[12px]">
+                <input
+                  type="checkbox"
+                  checked={draft.alerts.recoveryNotify !== false}
+                  onChange={(event) => setDraft({ ...draft, alerts: { ...draft.alerts, recoveryNotify: event.target.checked } })}
+                />
+                已推送的告警恢复后发一条恢复消息到 Webhook
+              </label>
             </Field>
           </div>
 
@@ -408,24 +498,27 @@ export function SettingsPage() {
             </div>
             {draft.webhooks.length === 0 ? (
               <div className="rounded-lg border px-3 py-3 text-[11px] faint" style={{ borderColor: 'var(--border)' }}>
-                支持飞书群机器人、企业微信群机器人、通用 Webhook（POST JSON）。
+                支持飞书、企业微信、通用 JSON Webhook、ntfy（纯文本 POST）、Bark（iOS 推送 JSON）、Telegram（Bot sendMessage，URL 带 ?chat_id=）。
               </div>
             ) : (
               <div className="space-y-2">
                 {draft.webhooks.map((hook) => (
                   <div key={hook.id} className="flex flex-wrap items-center gap-1.5">
                     <select
-                      className="input h-8 w-[92px] text-xs"
+                      className="input h-8 w-[104px] text-xs"
                       value={hook.type}
                       onChange={(event) => updateHook(hook.id, { type: event.target.value as WebhookConfig['type'] })}
                     >
                       <option value="feishu">飞书</option>
                       <option value="wecom">企微</option>
                       <option value="generic">通用</option>
+                      <option value="ntfy">ntfy</option>
+                      <option value="bark">Bark</option>
+                      <option value="telegram">Telegram</option>
                     </select>
                     <input
                       className="input h-8 min-w-[180px] flex-1 text-xs"
-                      placeholder="https://..."
+                      placeholder={hookPlaceholder(hook.type)}
                       value={hook.url}
                       onChange={(event) => updateHook(hook.id, { url: event.target.value })}
                     />
@@ -469,6 +562,116 @@ export function SettingsPage() {
           onSaved={(next) => setDraft(next)}
         />
       </Section>
+
+      <div className="grid gap-4 xl:grid-cols-2">
+        <Section title="计量去重与模型别名" extra={<span className="text-[11px] faint">保存后生效</span>}>
+          <div className="space-y-3">
+            <Field label="重叠计量策略" hint="同一账户同一天既有官方/中转权威账单、又有本机按量日志时如何避免双算">
+              <select
+                className="input"
+                value={draft.overlapPolicy ?? 'prefer-authoritative'}
+                onChange={(event) => setDraft({ ...draft, overlapPolicy: event.target.value as Settings['overlapPolicy'] })}
+              >
+                <option value="prefer-authoritative">优先权威账单：有官方/中转账单的日子不叠加本机按量日志（推荐）</option>
+                <option value="combine">全部相加：不做跨来源去重</option>
+              </select>
+            </Field>
+            <Field label="模型别名归并" hint="每行一条：原始模型名 = 规范模型名；原始名支持结尾 * 前缀匹配。用于合并同一模型的不同命名，并统一查价目表">
+              <textarea
+                className="input min-h-[96px] font-mono text-xs"
+                placeholder={'gpt-4o-mini-2024-07-18 = gpt-4o-mini\nclaude-sonnet-4-* = claude-sonnet-4'}
+                value={aliasText}
+                onChange={(event) => setAliasText(event.target.value)}
+              />
+            </Field>
+          </div>
+        </Section>
+
+        <Section
+          title="多设备同步（共享文件夹）"
+          extra={
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={deviceBusy}
+              onClick={async () => {
+                setDeviceBusy(true)
+                try {
+                  const nextSettings = await services.updateSettings({ deviceSync: draft.deviceSync ?? { enabled: true } })
+                  setDraft(nextSettings)
+                  const overview = await services.getDeviceSync(true)
+                  setDeviceSync(overview)
+                  await reload()
+                  const skippedMsg = overview.skippedHints?.[0]
+                  const syncSummary = `已同步：新并入远端套餐日志 ${overview.mergedPlanAdded ?? 0} 条`
+                  const warnMsg = overview.errors[0] ?? skippedMsg
+                  toast.push(warnMsg ? `${syncSummary}（${warnMsg}）` : syncSummary, warnMsg ? 'warn' : 'ok')
+                } catch (caught) {
+                  toast.push(`同步失败：${caught instanceof Error ? caught.message : String(caught)}`, 'error')
+                } finally {
+                  setDeviceBusy(false)
+                }
+              }}
+            >
+              {deviceBusy ? <Spinner size={12} /> : <RefreshCw size={12} />}
+              保存并同步
+            </button>
+          }
+        >
+          <div className="space-y-3 text-[12px]">
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={draft.deviceSync?.enabled ?? false}
+                onChange={(event) => setDraft({ ...draft, deviceSync: { ...(draft.deviceSync ?? {}), enabled: event.target.checked } })}
+              />
+              启用多设备日志与额度共享（需配合 Syncthing / 坚果云 / OneDrive 等同步目录）
+            </label>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="同步文件夹绝对路径" hint="如 D:\Sync\tokenpanel；该目录不要放数据主目录">
+                <input
+                  className="input"
+                  value={draft.deviceSync?.folder ?? ''}
+                  placeholder="绝对路径"
+                  onChange={(event) => setDraft({ ...draft, deviceSync: { ...(draft.deviceSync ?? {}), folder: event.target.value } })}
+                />
+              </Field>
+              <Field label="本机显示名" hint="在其他设备列表里显示的名字">
+                <input
+                  className="input"
+                  value={draft.deviceSync?.deviceLabel ?? ''}
+                  placeholder="如 公司电脑 / 家里台式机"
+                  onChange={(event) => setDraft({ ...draft, deviceSync: { ...(draft.deviceSync ?? {}), deviceLabel: event.target.value } })}
+                />
+              </Field>
+            </div>
+            <p className="text-[11px] faint">
+              交换近 30 天套餐本地日志的 token 明细（时间、模型、token 数与耗时）和额度摘要，自动按同厂商套餐归并去重后合并统计。不含 API Key、Token、对话正文或项目路径；后台刷新也会自动同步。
+            </p>
+            {deviceSync?.enabled ? (
+              <div className="space-y-1.5 text-[11px]">
+                {deviceSync.peers.map((peer) => (
+                  <div key={peer.deviceId} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5" style={{ borderColor: 'var(--border)' }}>
+                    <span className="font-medium">
+                      {peer.label ?? peer.deviceId} {peer.source === 'local' ? <Badge tone="accent">本机</Badge> : <Badge>远端</Badge>} {peer.stale ? <Badge tone="warn">超 24h 未更新</Badge> : null}
+                    </span>
+                    <span className="muted">
+                      套餐日志 {formatTokensShort(peer.sharedPlanTokens ?? 0)} · {peer.sharedPlanCount ?? 0} 条{peer.mergedPlanCount !== undefined ? `（已并入 ${peer.mergedPlanCount} 条）` : ''} · 更新于 {formatDateTime(peer.updatedAt)}
+                    </span>
+                    {peer.quotas.length > 0 ? (
+                      <div className="w-full truncate text-[10px] faint" title={peer.quotas.map((q) => `${q.label}${q.remainingPct !== undefined ? ` 余 ${q.remainingPct.toFixed(0)}%` : q.balance !== undefined ? ` 余额 ${q.balance}` : ''}`).join('；')}>
+                        {peer.quotas.slice(0, 5).map((q) => `${q.label}${q.remainingPct !== undefined ? ` 余 ${q.remainingPct.toFixed(0)}%` : q.balance !== undefined ? ` 余额 ${q.balance}` : ''}`).join(' · ')}
+                      </div>
+                    ) : null}
+                  </div>
+                ))}
+                {deviceSync.errors.length > 0 ? <div style={{ color: 'var(--warn)' }}>{deviceSync.errors.join('；')}</div> : null}
+                {deviceSync.skippedHints?.length ? <div style={{ color: 'var(--warn)' }}>{deviceSync.skippedHints.join('；')}</div> : null}
+              </div>
+            ) : null}
+          </div>
+        </Section>
+      </div>
 
       <Section
         title="价目覆盖"
@@ -714,7 +917,7 @@ export function SettingsPage() {
           </div>
         ) : null}
         <div className="mt-3 space-y-1 text-[11px] muted">
-          <div>· uTools 插件没有后台常驻进程：数据在打开面板时刷新，告警也在刷新时评估。</div>
+          <div>· uTools 插件窗口关闭后进程退出：面板打开期间按刷新周期自动刷新；需要完全后台常驻刷新与告警推送，可运行 npm run serve 或 npm run headless。</div>
           <div>· 标记「实验性」的套餐接口来自社区逆向，可能随时失效；失败会保留上次成功数据并给出错误提示。</div>
           <div>· 密钥使用 AES-256-GCM 加密存储，但无法防御本机恶意程序；请勿把数据目录同步到公共网盘。</div>
           <div>· 费用以美元为内部单位；人民币账户按汇率折算展示，单条记录保留写入时的价格与原始费用。</div>

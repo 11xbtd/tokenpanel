@@ -3,6 +3,7 @@ import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { bodyLimit } from 'hono/body-limit'
 import { promises as fs } from 'node:fs'
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -27,6 +28,13 @@ const password = process.env.TOKENPANEL_PASSWORD ?? ''
 const demo = process.env.TOKENPANEL_DEMO === '1' || process.argv.includes('--demo')
 const openEnv = process.env.TOKENPANEL_OPEN
 const shouldOpen = openEnv === '0' ? false : openEnv === '1' || process.argv.includes('--open')
+const headless = process.argv.includes('--headless') || process.env.TOKENPANEL_HEADLESS === '1'
+const extraAllowedHosts = (process.env.TOKENPANEL_ALLOWED_HOSTS ?? '')
+  .split(',')
+  .map((item) => item.trim().toLowerCase())
+  .filter(Boolean)
+const normalizeHostname = (value: string) => value.replace(/^\[|\]$/g, '').toLowerCase()
+const localHostnames = new Set(['127.0.0.1', 'localhost', '::1', normalizeHostname(host), ...extraAllowedHosts.map(normalizeHostname)])
 
 if (!Number.isInteger(port) || port <= 0 || port > 65535) {
   console.error('端口无效：TOKENPANEL_PORT 必须是 1-65535 的整数')
@@ -57,6 +65,44 @@ app.use('/api/*', async (c, next) => {
   console.log(`${c.req.method} ${c.req.path} ${c.res.status} ${Date.now() - started}ms`)
 })
 
+// 防 DNS Rebinding 与跨站写请求：非通配绑定时校验 Host 白名单，写操作校验 Origin / Sec-Fetch-Site。
+app.use('/api/*', async (c, next) => {
+  const rawHost = (c.req.header('host') ?? '').trim()
+  if (!rawHost) return c.json({ error: { code: 'forbidden', message: '缺少 Host 头' } }, 403)
+  const wildcardBind = host === '0.0.0.0' || host === '::'
+  if (!wildcardBind) {
+    let hostname = ''
+    try {
+      hostname = normalizeHostname(new URL(`http://${rawHost}`).hostname)
+    } catch {
+      return c.json({ error: { code: 'forbidden', message: '非法 Host 头' } }, 403)
+    }
+    if (!localHostnames.has(hostname)) {
+      return c.json({ error: { code: 'forbidden', message: 'Host 不在允许列表（可通过 TOKENPANEL_ALLOWED_HOSTS 配置）' } }, 403)
+    }
+  }
+  const method = c.req.method.toUpperCase()
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    if ((c.req.header('sec-fetch-site') ?? '').toLowerCase() === 'cross-site') {
+      return c.json({ error: { code: 'forbidden', message: '拒绝跨站写请求' } }, 403)
+    }
+    const origin = c.req.header('origin')
+    if (origin) {
+      let originHost = ''
+      try {
+        originHost = new URL(origin).host.toLowerCase()
+      } catch {
+        return c.json({ error: { code: 'forbidden', message: '非法 Origin' } }, 403)
+      }
+      const devOrigin = originHost === 'localhost:5173' || originHost === '127.0.0.1:5173'
+      if (originHost !== rawHost.toLowerCase() && !devOrigin && !extraAllowedHosts.includes(originHost)) {
+        return c.json({ error: { code: 'forbidden', message: 'Origin 与 Host 不一致，拒绝跨站请求' } }, 403)
+      }
+    }
+  }
+  await next()
+})
+
 app.use('*', async (c, next) => {
   if (!password || c.req.path === '/api/health') {
     await next()
@@ -66,7 +112,9 @@ app.use('*', async (c, next) => {
   if (header.startsWith('Basic ')) {
     const decoded = Buffer.from(header.slice(6), 'base64').toString('utf8')
     const pass = decoded.slice(decoded.indexOf(':') + 1)
-    if (pass === password) {
+    const a = createHash('sha256').update(pass).digest()
+    const b = createHash('sha256').update(password).digest()
+    if (timingSafeEqual(a, b)) {
       await next()
       return
     }
@@ -103,6 +151,8 @@ app.get('/api/health', (c) => c.json({ ok: true, version: VERSION, demo }))
 
 app.get('/api/bootstrap', async (c) => c.json(await service.getBootstrap()))
 
+app.get('/api/local-subscriptions', async (c) => c.json(await service.getLocalSubscriptions()))
+
 app.get('/api/news', async (c) => c.json(await service.getNews(c.req.query('force') === '1', (c.req.query('stream') ?? 'official') as NewsStream, c.req.query('cached') === '1')))
 
 app.post('/api/news/preferences', async (c) => c.json(await service.updateNewsPreferences(await readJson<NewsPreferencesInput>(c))))
@@ -125,6 +175,43 @@ app.delete('/api/accounts/:id', async (c) => {
 
 app.post('/api/accounts/:id/refresh', async (c) => c.json(await service.refreshAccount(c.req.param('id'))))
 
+app.post('/api/accounts/:id/limit-hit', async (c) => {
+  const body = (await c.req.json().catch(() => null)) as { clear?: boolean; resetsAt?: number; reason?: string } | null
+  if (!body || body.clear === true || (body.resetsAt === undefined && body.reason === undefined)) {
+    await service.setLimitHit(c.req.param('id'), null)
+  } else {
+    await service.setLimitHit(c.req.param('id'), {
+      ...(body.resetsAt !== undefined ? { resetsAt: Number(body.resetsAt) } : {}),
+      ...(body.reason !== undefined ? { reason: String(body.reason) } : {}),
+    })
+  }
+  return c.json({ ok: true })
+})
+
+app.get('/api/provider-status', async (c) => c.json(await service.getProviderStatuses(c.req.query('force') === '1')))
+
+app.get('/api/device-sync', async (c) => c.json(await service.getDeviceSync(false)))
+
+app.post('/api/device-sync/publish', async (c) => c.json(await service.getDeviceSync(true)))
+
+app.get('/api/session-insights', async (c) => {
+  const num = (value?: string) => (value && Number.isFinite(Number(value)) ? Number(value) : undefined)
+  return c.json(await service.getSessionInsights({ from: num(c.req.query('from')), to: num(c.req.query('to')) }))
+})
+
+app.post('/api/period-compare', async (c) =>
+  c.json(await service.comparePeriods(await readJson<{ aFrom: number; aTo: number; bFrom: number; bTo: number }>(c))),
+)
+
+app.get('/api/session-turns', async (c) =>
+  c.json(
+    await service.getSessionTurns({
+      sessionId: c.req.query('sessionId') ?? '',
+      clientId: c.req.query('clientId') || undefined,
+    }),
+  ),
+)
+
 app.post('/api/logs/scan', async (c) => c.json(await service.scanLogs()))
 
 app.post('/api/logs/rebuild', async (c) => c.json(await service.rebuildLogStats()))
@@ -139,14 +226,14 @@ app.get('/api/overview', async (c) => {
   return c.json(await service.getOverview(Number.isFinite(days) ? days : 30))
 })
 
-app.get('/api/usage', (c) => {
+app.get('/api/usage', async (c) => {
   const numberOrUndefined = (value?: string) => {
     if (!value) return undefined
     const num = Number(value)
     return Number.isFinite(num) ? num : undefined
   }
   return c.json(
-    service.getRecords({
+    await service.getRecords({
       from: numberOrUndefined(c.req.query('from')),
       to: numberOrUndefined(c.req.query('to')),
       accountId: c.req.query('accountId') || undefined,
@@ -188,7 +275,18 @@ app.get('/api/export/usage', (c) => {
 })
 
 app.get('/api/export/backup', async (c) => {
-  const json = await service.exportBackup(c.req.query('secrets') === '1')
+  if (c.req.query('secrets') === '1') {
+    throw new AppError('validation', '含密钥备份请使用 POST /api/export/backup（请求体 {"secrets":true}），避免密钥经 URL 或预取外泄')
+  }
+  const json = await service.exportBackup(false)
+  c.header('Content-Type', 'application/json; charset=utf-8')
+  c.header('Content-Disposition', `attachment; filename="tokenpanel-backup-${stamp()}.json"`)
+  return c.body(json)
+})
+
+app.post('/api/export/backup', async (c) => {
+  const body = await readJson<{ secrets?: boolean }>(c)
+  const json = await service.exportBackup(Boolean(body.secrets))
   c.header('Content-Type', 'application/json; charset=utf-8')
   c.header('Content-Disposition', `attachment; filename="tokenpanel-backup-${stamp()}.json"`)
   return c.body(json)
@@ -230,27 +328,46 @@ if (hasWeb) {
 
 app.notFound((c) => c.json({ error: { code: 'not_found', message: '接口不存在' } }, 404))
 
-const server = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
-  const url = `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${info.port}`
-  console.log(`TokenPanel ${VERSION} 已启动：${url}`)
-  console.log(`数据目录：${dataDir}${demo ? '（演示模式）' : ''}`)
-  if (shouldOpen) openBrowser(url)
-})
+if (!demo && process.env.TOKENPANEL_BACKGROUND_REFRESH !== '0') {
+  service.startScheduler()
+}
 
-server.on('error', (error: NodeJS.ErrnoException) => {
-  if (error.code === 'EADDRINUSE') {
-    console.error(`端口 ${port} 已被占用，请设置 TOKENPANEL_PORT 换一个端口`)
-  } else {
-    console.error('服务启动失败：', redact(error))
+if (headless) {
+  const keepAlive = setInterval(() => undefined, 60_000)
+  console.log(`TokenPanel ${VERSION} 后台常驻模式已启动（仅定时刷新/日志扫描/告警，不监听 HTTP）`)
+  console.log(`数据目录：${dataDir}`)
+  void service.refreshAll(false).catch((error) => console.error('首次后台刷新失败：', redact(error)))
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(signal, () => {
+      clearInterval(keepAlive)
+      service.stopScheduler()
+      process.exit(0)
+    })
   }
-  process.exit(1)
-})
-
-for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-  process.on(signal, () => {
-    server.close(() => process.exit(0))
-    setTimeout(() => process.exit(0), 2000)
+} else {
+  const server = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
+    const url = `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${info.port}`
+    console.log(`TokenPanel ${VERSION} 已启动：${url}`)
+    console.log(`数据目录：${dataDir}${demo ? '（演示模式）' : ''}`)
+    if (shouldOpen) openBrowser(url)
   })
+
+  server.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code === 'EADDRINUSE') {
+      console.error(`端口 ${port} 已被占用，请设置 TOKENPANEL_PORT 换一个端口`)
+    } else {
+      console.error('服务启动失败：', redact(error))
+    }
+    process.exit(1)
+  })
+
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(signal, () => {
+      service.stopScheduler()
+      server.close(() => process.exit(0))
+      setTimeout(() => process.exit(0), 2000)
+    })
+  }
 }
 
 function openBrowser(url: string): void {

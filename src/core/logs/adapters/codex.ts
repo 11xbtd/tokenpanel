@@ -1,10 +1,126 @@
+import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { ZSTDDecoder } from 'zstddec/stream'
 import type { LogFileStat, LogRecord, LogSourceAdapter } from '../types'
 import { displayPath, exists, hashId, listFiles, numberValue, readJsonLines, statFile, timestampMs } from '../util'
 
 function resolveHome(override?: string): string {
   return override ?? process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex')
+}
+
+const isRolloutFile = (name: string) => name.endsWith('.jsonl') || name.endsWith('.jsonl.zst')
+
+async function collectRolloutFiles(root: string): Promise<string[]> {
+  return [
+    ...(await listFiles(path.join(root, 'sessions'), isRolloutFile, 6)),
+    ...(await listFiles(path.join(root, 'archived_sessions'), isRolloutFile, 6)),
+  ]
+}
+
+/** 同时兼容明文 .jsonl 与 zstd 压缩的 .jsonl.zst（WASM 解码，Node 20 的 uTools 也可用）。 */
+async function readCodexLines(filePath: string): Promise<Array<Record<string, any>>> {
+  if (!filePath.endsWith('.zst')) return (await readJsonLines(filePath)) as Array<Record<string, any>>
+  const decoder = new ZSTDDecoder()
+  await decoder.init()
+  const compressed = await fs.readFile(filePath)
+  const decoded = decoder.decode(compressed)
+  const text = Buffer.from(decoded.buffer, decoded.byteOffset, decoded.byteLength).toString('utf8')
+  const out: Record<string, any>[] = []
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (parsed && typeof parsed === 'object') out.push(parsed as Record<string, any>)
+    } catch {
+      // 半行或损坏行跳过，与明文解析一致
+    }
+  }
+  return out
+}
+
+export interface CodexLocalRateLimitWindow {
+  usedPct: number
+  windowMinutes?: number
+  resetsAt?: number
+}
+
+export interface CodexLocalRateLimits {
+  observedAt: number
+  planType?: string
+  limitReachedType?: string
+  primary?: CodexLocalRateLimitWindow
+  secondary?: CodexLocalRateLimitWindow
+}
+
+function parseLocalWindow(row: any): CodexLocalRateLimitWindow | undefined {
+  const usedPct = numberValue(row?.used_percent, Number.NaN)
+  if (!Number.isFinite(usedPct)) return undefined
+  const minutes = numberValue(row?.window_minutes, Number.NaN)
+  const reset = numberValue(row?.resets_at, Number.NaN)
+  return {
+    usedPct: Math.min(100, Math.max(0, usedPct)),
+    ...(Number.isFinite(minutes) && minutes > 0 ? { windowMinutes: minutes } : {}),
+    ...(Number.isFinite(reset) && reset > 0 ? { resetsAt: reset < 1_000_000_000_000 ? reset * 1000 : reset } : {}),
+  }
+}
+
+/** 从最近改动的几份 Codex rollout 中提取最新的 rate_limits 快照（用于接口失败兜底与本地撞限流识别）。 */
+export async function readLatestCodexLocalRateLimits(homeOverride?: string, maxFiles = 4): Promise<CodexLocalRateLimits | undefined> {
+  try {
+    const root = resolveHome(homeOverride)
+    const paths = await collectRolloutFiles(root)
+    const stats: Array<{ path: string; mtimeMs: number }> = []
+    for (const filePath of paths) {
+      const stat = await statFile(filePath)
+      if (stat) stats.push({ path: filePath, mtimeMs: stat.mtimeMs })
+    }
+    stats.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    let best: CodexLocalRateLimits | undefined
+    for (const item of stats.slice(0, maxFiles)) {
+      let rawText = ''
+      if (item.path.endsWith('.zst')) {
+        const decoder = new ZSTDDecoder()
+        await decoder.init()
+        const decoded = decoder.decode(await fs.readFile(item.path))
+        rawText = Buffer.from(decoded.buffer, decoded.byteOffset, decoded.byteLength).toString('utf8')
+      } else {
+        rawText = await fs.readFile(item.path, 'utf8')
+      }
+      const lines = rawText.split('\n')
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const line = lines[i]
+        if (!line.includes('"rate_limits"')) continue
+        try {
+          const entry = JSON.parse(line)
+          if (entry?.type !== 'event_msg' || entry?.payload?.type !== 'token_count') continue
+          const rl = entry.payload.rate_limits
+          if (!rl || typeof rl !== 'object') continue
+          if (rl.limit_id && rl.limit_id !== 'codex') continue
+          const ts = timestampMs(entry.timestamp)
+          if (!ts) continue
+          if (!best || ts > best.observedAt) {
+            const primary = parseLocalWindow(rl.primary)
+            const secondary = parseLocalWindow(rl.secondary)
+            best = {
+              observedAt: ts,
+              ...(typeof rl.plan_type === 'string' ? { planType: rl.plan_type } : {}),
+              ...(rl.rate_limit_reached_type ? { limitReachedType: String(rl.rate_limit_reached_type) } : {}),
+              ...(primary ? { primary } : {}),
+              ...(secondary ? { secondary } : {}),
+            }
+          }
+          break
+        } catch {
+          // 跳过异常行继续往前找
+        }
+      }
+    }
+    return best
+  } catch {
+    return undefined
+  }
 }
 
 /** Codex 里属于"执行侧"的 item，算调用间隔时要从等待时间里扣掉。 */
@@ -44,29 +160,34 @@ export function createCodexAdapter(homeOverride?: string): LogSourceAdapter {
 
   return {
     id: 'codex',
-    version: 3,
+    version: 4,
     name: 'Codex CLI',
-    description: '读取 Codex rollout 日志；一轮只有一次模型调用时给逐请求速度与首字，多次调用只保留整轮耗时，不把整轮速度复制成每次调用。',
+    description: '读取 Codex rollout 日志（支持明文 .jsonl 与压缩 .jsonl.zst）；一轮只有一次模型调用时给逐请求速度与首字，多次调用只保留整轮耗时。',
     capabilities: { tokens: true, cache: true, speed: true, ttft: true },
     async detect() {
       return {
         available: (await exists(path.join(root, 'sessions'))) || (await exists(path.join(root, 'archived_sessions'))),
         paths: [displayPath(path.join(root, 'sessions')), displayPath(path.join(root, 'archived_sessions'))],
-        note: '压缩的 .zst 会话暂不读取。',
+        note: '支持明文与 .zst 压缩会话；只读取 token、耗时与限流快照字段。',
       }
     },
-    async listFiles(): Promise<LogFileStat[]> {
-      const files = [
-        ...(await listFiles(path.join(root, 'sessions'), (name) => name.endsWith('.jsonl'), 6)),
-        ...(await listFiles(path.join(root, 'archived_sessions'), (name) => name.endsWith('.jsonl'), 6)),
-      ]
+    async listFiles(extraRoots?: string[]): Promise<LogFileStat[]> {
+      const fileSet = new Set(await collectRolloutFiles(root))
+      for (const extra of extraRoots ?? []) {
+        const trimmed = extra.trim()
+        if (!trimmed) continue
+        for (const candidate of [trimmed, path.join(trimmed, 'sessions')]) {
+          for (const file of await listFiles(candidate, isRolloutFile, 6)) fileSet.add(file)
+        }
+      }
+      const files = [...fileSet]
       const stats: LogFileStat[] = []
       for (const file of files) {
         const stat = await statFile(file)
         if (!stat) continue
         stats.push({
           path: file,
-          sessionId: path.basename(file, '.jsonl'),
+          sessionId: path.basename(file).replace(/\.jsonl(\.zst)?$/, ''),
           size: stat.size,
           mtimeMs: stat.mtimeMs,
         })
@@ -74,7 +195,8 @@ export function createCodexAdapter(homeOverride?: string): LogSourceAdapter {
       return stats
     },
     async parseFile(file: LogFileStat): Promise<LogRecord[]> {
-      const lines = await readJsonLines(file.path)
+      const lines = await readCodexLines(file.path)
+      const canonicalPath = file.path.replace(/\.zst$/, '')
       const records: LogRecord[] = []
       const seen = new Set<string>()
       let model = 'unknown'
@@ -162,7 +284,7 @@ export function createCodexAdapter(homeOverride?: string): LogSourceAdapter {
           // 折算速度超过物理上限，说明这段窗口里混进了别的调用，宁可这条不给速度。
           const usableGap = gapSpeed !== undefined && gapSpeed <= 500 ? gapMs : undefined
           const record: LogRecord = {
-            externalId: `codex:${hashId(file.path, payload.turn_id, key, ts)}`,
+            externalId: `codex:${hashId(canonicalPath, payload.turn_id, key, ts)}`,
             ts,
             model: info.model ?? info.model_name ?? model,
             inputTokens: uncached,

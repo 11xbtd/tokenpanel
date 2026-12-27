@@ -12,6 +12,7 @@ interface RecordAccumulator {
   cacheRead: number
   cacheWrite: number
   externalId: string
+  dayKey?: string
 }
 
 async function fetchOpenAiUsageBuckets(ctx: AdapterContext, start: number, end: number): Promise<any[]> {
@@ -111,6 +112,7 @@ function finalize(
     })
     records.push({
       ts: row.ts,
+      dayKey: row.dayKey,
       model: row.model,
       inputTokens: row.input,
       outputTokens: row.output,
@@ -173,6 +175,7 @@ export async function openaiUsage(ctx: AdapterContext, since: number): Promise<R
         cacheRead: cached,
         cacheWrite: 0,
         externalId: `openai:${ts}:${model}`,
+        dayKey: new Date(ts * 1000).toISOString().slice(0, 10),
       })
     }
   }
@@ -273,6 +276,7 @@ export async function anthropicUsage(ctx: AdapterContext, since: number): Promis
         cacheRead: toNumber(row.cache_read_input_tokens) ?? 0,
         cacheWrite,
         externalId: `anthropic:${bucket.starting_at ?? bucket.start_time}:${model}`,
+        dayKey: new Date(ts).toISOString().slice(0, 10),
       })
     }
   }

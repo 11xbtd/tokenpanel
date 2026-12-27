@@ -3,23 +3,17 @@ import { getProvider } from '../providers/registry'
 
 /**
  * 按模型名归属：只认模型名里自带厂商的（kimi、glm、minimax、deepseek…）。
- * 每个厂商给一串**候选账户**，按顺序取第一个已存在的：
- * 先套餐后按量——同一个模型既可能是订阅调用（Kimi Code），
- * 也可能是按量 API key 调用（在客户端里配的 DeepSeek key），由你建了哪种账户决定。
- * Qoder 的 dfmodel/qfmodel 这类是客户端内部 key，同一个 key 可能指向任何厂商
- * （用户自配的 MiniMax 就叫 dfmodel），写死规则会算错，所以不在这里认，交给日志源里显式绑定。
+ * 同一预设存在多个账户时，先按 baseUrl 精确匹配，再退回该预设第一个已存在账户；
+ * 想完全确定归属时请写带 providerPattern（厂商线索或 baseUrl）或 modelPattern 的显式绑定。
  */
 const MODEL_RULES: Array<{ pattern: RegExp; providerIds: string[] }> = [
-  // 订阅专用模型名：只可能来自套餐客户端，只认套餐账户（避免把订阅调用算成按量）。
   { pattern: /kimi-for-coding|kimi-code\/|k3-/i, providerIds: ['kimi-code-plan'] },
   { pattern: /codex/i, providerIds: ['codex-plan'] },
-  // 通用厂商模型名：先匹配套餐账户，没有再匹配按量账户。
   { pattern: /kimi|moonshot/i, providerIds: ['kimi-code-plan', 'kimi-cn', 'kimi-global'] },
   { pattern: /glm|zhipu|bigmodel/i, providerIds: ['glm-plan', 'zai-plan', 'zhipu-balance'] },
   { pattern: /minimax/i, providerIds: ['minimax-plan', 'minimax-balance'] },
   { pattern: /claude|anthropic/i, providerIds: ['claude-plan'] },
   { pattern: /gpt-|^o[134]/i, providerIds: ['codex-plan'] },
-  // 按量厂商：客户端里配的 API key 调用。
   { pattern: /deepseek/i, providerIds: ['deepseek'] },
   { pattern: /qwen|qwq|dashscope/i, providerIds: ['aliyun-bailian'] },
   { pattern: /gemini/i, providerIds: ['gemini'] },
@@ -33,12 +27,9 @@ const MODEL_RULES: Array<{ pattern: RegExp; providerIds: string[] }> = [
   { pattern: /sensenova/i, providerIds: ['sensenova'] },
 ]
 
-/**
- * 按日志里的厂商线索归属：ZCode 的 model_usage.provider_id 直接写着套餐来源
- * （builtin:bigmodel-start-plan = 智谱 GLM 编程套餐，builtin:bigmodel = 按量 BigModel），
- * 比模型名更可靠，模型名被用户改过时也能认出来。
- */
 const PROVIDER_HINT_RULES: Array<{ pattern: RegExp; providerIds: string[] }> = [
+  // WorkBuddy 平台内可跑 Kimi/DeepSeek 等模型，但消耗的是 WorkBuddy 自身额度，固定归 WorkBuddy 账户，不走模型名规则。
+  { pattern: /^workbuddy$/i, providerIds: ['workbuddy'] },
   { pattern: /bigmodel-start-plan/i, providerIds: ['glm-plan', 'zai-plan'] },
   { pattern: /bigmodel/i, providerIds: ['zhipu-balance'] },
   { pattern: /zhipu/i, providerIds: ['zhipu-balance', 'glm-plan'] },
@@ -55,7 +46,6 @@ const PROVIDER_HINT_RULES: Array<{ pattern: RegExp; providerIds: string[] }> = [
   { pattern: /xai|grok/i, providerIds: ['xai'] },
 ]
 
-/** 账户落在哪个页签：订阅套餐预设与登记了窗口的手动账户都算套餐侧。 */
 export function accountBillingMode(account: AccountPublic): BillingMode | 'mixed' {
   const preset = getProvider(account.providerId)
   if (preset?.category === 'plan' || preset?.defaultBillingMode === 'plan') return 'plan'
@@ -68,7 +58,6 @@ export function accountBillingMode(account: AccountPublic): BillingMode | 'mixed
   return 'api'
 }
 
-/** 本机日志记录归属到账户后的计费侧：日志只有 token，没有厂商金额，所以倾向套餐。 */
 export function logBillingModeForAccount(account: AccountPublic): BillingMode {
   const preset = getProvider(account.providerId)
   if (preset?.category === 'plan' || preset?.defaultBillingMode === 'plan') return 'plan'
@@ -87,8 +76,38 @@ function patternMatches(model: string, pattern?: string): boolean {
   }
 }
 
+function normalizeBase(value?: string): string {
+  return (value ?? '').trim().toLowerCase().replace(/\/+$/, '')
+}
+
+/** 同一预设多账户时，用日志/config 里的 baseUrl 缩小到具体账户。 */
+function pickAmongCandidates(
+  providerIds: string[],
+  accounts: AccountPublic[],
+  baseUrl?: string,
+): AccountPublic | undefined {
+  const candidates = providerIds.flatMap((providerId) =>
+    accounts.filter((account) => account.providerId === providerId),
+  )
+  if (candidates.length === 0) return undefined
+  const wanted = normalizeBase(baseUrl)
+  if (wanted) {
+    const exact = candidates.find((account) => normalizeBase(account.options.baseUrl) === wanted)
+    if (exact) return exact
+    const byHost = candidates.filter((account) => {
+      const candidate = normalizeBase(account.options.baseUrl)
+      return candidate && (wanted.startsWith(`${candidate}/`) || candidate.startsWith(`${wanted}/`))
+    })
+    if (byHost.length === 1) return byHost[0]
+  }
+  // 默认绑定偏好无 modelPattern 的第一条
+  return candidates[0]
+}
+
 export function autoAccountForSource(sourceId: string, accounts: AccountPublic[]): string | undefined {
   const preferred: Record<string, string[]> = {
+    workbuddy: ['workbuddy'],
+    'kimi-work': ['kimi-code-plan'],
     'kimi-code': ['kimi-code-plan'],
     'kimi-cli': ['kimi-code-plan'],
     'claude-code': ['claude-plan'],
@@ -102,16 +121,12 @@ export function autoAccountForSource(sourceId: string, accounts: AccountPublic[]
   return undefined
 }
 
-/** 新发现的来源先按客户端suggest一条默认归属，用户可以再加细分规则。 */
 export function defaultBindingsFor(sourceId: string, accounts: AccountPublic[]): LogSourceBinding[] {
   const accountId = autoAccountForSource(sourceId, accounts)
   return accountId ? [{ accountId }] : []
 }
 
-/** 这个模型的自动规则指向哪些预设（按优先级）；没命中规则返回空数组。 */
 export function suggestedProviders(model: string, hint?: string): string[] {
-  // 厂商线索比模型名硬：ZCode 里 builtin:bigmodel（按量）与 builtin:bigmodel-start-plan（套餐）
-  // 指向同一批模型，只有 provider_id 能分清。
   if (hint) {
     const byHint = PROVIDER_HINT_RULES.find((rule) => rule.pattern.test(hint))?.providerIds
     if (byHint) return byHint
@@ -119,53 +134,62 @@ export function suggestedProviders(model: string, hint?: string): string[] {
   return MODEL_RULES.find((rule) => rule.pattern.test(model))?.providerIds ?? []
 }
 
+export interface AttributionContext {
+  /** 客户端配置或日志中观测到的 baseUrl（用于同预设多账户归属）。 */
+  baseUrl?: string
+}
+
 export function resolveAccountForRecord(
   model: string,
   setting: LogSourceSetting | undefined,
   accounts: AccountPublic[],
   hint?: string,
+  context?: AttributionContext,
 ): { account?: AccountPublic; via: 'manual' | 'auto' | 'provider' | 'none' } {
   const bindings = setting?.bindings ?? []
   const byAccount = (accountId?: string) => (accountId ? accounts.find((item) => item.id === accountId) : undefined)
-  const byProvider = (providerId: string) => accounts.find((item) => item.providerId === providerId)
+  const providerText = `${hint ?? ''} ${context?.baseUrl ?? ''}`.trim()
+  const providerMatches = (pattern?: string) => !pattern || patternMatches(providerText, pattern)
 
-  // 1. 显式“绑定账户 + 模型匹配”优先，可写多条，让一个客户端同时喂给多个套餐。
+  // 1. 显式“绑定账户 + 模型匹配”（可同时限制 providerPattern），顺序即优先级。失效账户绑定跳过继续匹配。
   for (const binding of bindings) {
-    if (binding.modelPattern && patternMatches(model, binding.modelPattern)) {
-      const account = byAccount(binding.accountId)
-      if (account) return { account, via: 'manual' }
-      // 用户明确指定了归属账户，但账户没了：宁可不落，也别乱归。
-      return { via: 'none' }
-    }
+    if (!binding.modelPattern) continue
+    if (!patternMatches(model, binding.modelPattern)) continue
+    if (!providerMatches(binding.providerPattern)) continue
+    const account = byAccount(binding.accountId)
+    if (account) return { account, via: 'manual' }
   }
-  // 2. 日志自带的厂商线索（ZCode 的 provider_id 等）比模型名更硬：
-  // builtin:bigmodel（按量 BigModel）和 builtin:bigmodel-start-plan（GLM 编程套餐）
-  // 用的是同一批模型名，只有 provider_id 能分清。
+
+  // 2. 显式厂商/baseUrl 绑定（无模型正则）：优先于通用厂商/模型名规则，解决同预设多账户混归。
+  for (const binding of bindings) {
+    if (!binding.providerPattern || binding.modelPattern) continue
+    if (!providerMatches(binding.providerPattern)) continue
+    const account = byAccount(binding.accountId)
+    if (account) return { account, via: 'manual' }
+  }
+
+  // WorkBuddy 多账号标签（workbuddy:<uid>）：仅允许上方规则 1/2 的显式绑定归并，未命中不归属，绝不落入模型名规则。
+  if (hint && /^workbuddy:/i.test(hint)) return { via: 'none' }
+
+  // 3. 日志自带的厂商线索（provider_id 等）。
   if (hint) {
     for (const rule of PROVIDER_HINT_RULES) {
       if (!rule.pattern.test(hint)) continue
-      for (const providerId of rule.providerIds) {
-        const account = byProvider(providerId)
-        if (account) return { account, via: 'provider' }
-      }
-      return { via: 'none' }
+      const account = pickAmongCandidates(rule.providerIds, accounts, context?.baseUrl)
+      return account ? { account, via: 'provider' } : { via: 'none' }
     }
   }
-  // 3. 模型规则：候选预设按优先级取第一个已存在的账户
-  //（先套餐后按量：订阅调用归套餐，按量 API key 调用归按量账户）。
+
+  // 4. 模型规则。
   for (const rule of MODEL_RULES) {
     if (!rule.pattern.test(model)) continue
-    for (const providerId of rule.providerIds) {
-      const account = byProvider(providerId)
-      if (account) return { account, via: 'auto' }
-    }
-    // 模型名明确是别家的，却没有对应账户：不落库，
-    // 更不能落到默认绑定上——那等于把别家的调用算进这个套餐。
-    return { via: 'none' }
+    const account = pickAmongCandidates(rule.providerIds, accounts, context?.baseUrl)
+    return account ? { account, via: 'auto' } : { via: 'none' }
   }
-  // 4. 没有任何规则命中的模型（自定义 key），走不带模型匹配的默认绑定。
+
+  // 5. 默认兜底绑定（既没有模型匹配，也没有 providerPattern）。
   for (const binding of bindings) {
-    if (binding.modelPattern) continue
+    if (binding.modelPattern || binding.providerPattern) continue
     const account = byAccount(binding.accountId)
     if (account) return { account, via: 'manual' }
   }
@@ -176,20 +200,60 @@ export function bindingsChanged(before: LogSourceBinding[], after: LogSourceBind
   if (before.length !== after.length) return true
   return before.some((binding, index) => {
     const other = after[index]
-    return binding.accountId !== other?.accountId || binding.modelPattern !== other?.modelPattern
+    return binding.accountId !== other?.accountId
+      || binding.modelPattern !== other?.modelPattern
+      || binding.providerPattern !== other?.providerPattern
   })
 }
 
-/** 归属映射变过的来源：已导入记录要清掉重扫，否则同一个 externalId 会既算未归属又算进账户。 */
 export function reboundSources(previous: LogSourceSetting[], next: LogSourceSetting[]): LogSourceSetting[] {
   return next.filter((source) => {
     const old = previous.find((item) => item.id === source.id)
-    return old !== undefined && bindingsChanged(old.bindings, source.bindings)
+    const pathsBefore = (old?.paths ?? []).join('|')
+    const pathsAfter = (source.paths ?? []).join('|')
+    return old !== undefined && (bindingsChanged(old.bindings, source.bindings) || pathsBefore !== pathsAfter)
   })
 }
 
-/** 同一账户只需一条默认规则；再补带模型匹配的细分规则。 */
 export function bindingKey(binding: LogSourceBinding): string {
-  const pattern = binding.modelPattern?.trim()
-  return pattern ? `pattern:${pattern}` : `default:${binding.accountId ?? ''}`
+  const pattern = binding.modelPattern?.trim() ?? ''
+  const provider = binding.providerPattern?.trim() ?? ''
+  return `pattern:${pattern}:provider:${provider}:account:${provider || pattern ? '' : binding.accountId ?? ''}`
+}
+
+/**
+ * 为本地多个 WorkBuddy 套餐账户自动维护按用户 ID 的 providerPattern 绑定：
+ * 已匹配的绑定保持稳定；新出现的 WorkBuddy 用户优先配给标签带其 UID 前缀的空闲账户，否则配给尚未绑定的账户。
+ * 不会把两个不同 WorkBuddy 用户并进同一个账户。
+ */
+export function reconcileWorkBuddyBindings(
+  bindings: LogSourceBinding[],
+  knownUserIds: string[],
+  accounts: AccountPublic[],
+): LogSourceBinding[] {
+  const validAccountIds = new Set(accounts.filter((item) => item.enabled).map((item) => item.id))
+  const kept = bindings.filter((binding) => binding.accountId && validAccountIds.has(binding.accountId) && (binding.modelPattern || binding.providerPattern))
+  const wbAccounts = accounts.filter((item) => item.providerId === 'workbuddy' && item.enabled)
+  const usedAccounts = new Set(kept.map((binding) => binding.accountId as string))
+
+  const coversUid = (uid: string) =>
+    kept.some((binding) => binding.providerPattern && patternMatches(`workbuddy:${uid}`, binding.providerPattern))
+
+  const added: LogSourceBinding[] = []
+  for (const uid of knownUserIds) {
+    if (coversUid(uid)) continue
+    const shortUid = uid.slice(0, 8).toLowerCase()
+    const byLabel = wbAccounts.find((item) => !usedAccounts.has(item.id) && item.label.toLowerCase().includes(shortUid))
+    const target = byLabel ?? wbAccounts.find((item) => !usedAccounts.has(item.id))
+    if (!target) continue
+    const binding: LogSourceBinding = { accountId: target.id, providerPattern: `^workbuddy:${uid}$` }
+    kept.push(binding)
+    added.push(binding)
+    usedAccounts.add(target.id)
+  }
+
+  // 没有任何按用户绑定时保留原裸绑定；一旦有按用户绑定就剔除裸默认绑定，避免兜到错误账户。
+  if (added.length === 0 && kept.some((binding) => binding.providerPattern)) return kept
+  if (added.length === 0) return bindings
+  return kept.filter((binding) => binding.providerPattern || binding.modelPattern)
 }

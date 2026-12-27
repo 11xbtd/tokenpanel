@@ -1,5 +1,6 @@
 import snapshot from './snapshot.json'
 import type { ModelPrice, PriceOverridesFile, SnapshotFile } from './types'
+import { applyModelAlias } from '../util/model'
 
 const DATA = snapshot as unknown as SnapshotFile
 
@@ -78,6 +79,7 @@ export class Pricing {
   private byBase = new Map<string, Candidate[]>()
   private overrides: PriceOverridesFile
   private fx: number
+  private aliases: Record<string, string> = {}
 
   constructor(overrides: PriceOverridesFile, fxUsdCny: number) {
     this.overrides = overrides
@@ -127,6 +129,10 @@ export class Pricing {
     this.overrides = overrides
   }
 
+  setModelAliases(aliases?: Record<string, string>): void {
+    this.aliases = { ...(aliases ?? {}) }
+  }
+
   private providerMatches(provider: string | undefined, providerId?: string): boolean {
     if (!provider || !providerId) return false
     const aliases = PROVIDER_ALIASES[providerId] ?? [providerId]
@@ -144,17 +150,22 @@ export class Pricing {
         outputPerM: override.outputPerM * factor,
         cacheReadPerM: override.cacheReadPerM !== undefined ? override.cacheReadPerM * factor : undefined,
         cacheWritePerM: override.cacheWritePerM !== undefined ? override.cacheWritePerM * factor : undefined,
+        cacheWrite1hPerM: override.cacheWrite1hPerM !== undefined ? override.cacheWrite1hPerM * factor : undefined,
       }
     }
     return undefined
   }
 
   lookup(model: string, providerId?: string): PriceMatch | undefined {
-    const override = this.overrideFor(model)
-    if (override) return { price: override, matchKey: model, overridden: true, confidence: 'exact' }
+    const rawOverride = this.overrideFor(model)
+    if (rawOverride) return { price: rawOverride, matchKey: model, overridden: true, confidence: 'exact' }
 
-    const key = normalize(model)
-    const base = normalize(baseName(model))
+    const aliased = applyModelAlias(model, this.aliases)
+    const override = aliased !== model ? this.overrideFor(aliased) : undefined
+    if (override) return { price: override, matchKey: override.model, overridden: true, confidence: 'exact' }
+
+    const key = normalize(aliased)
+    const base = normalize(baseName(aliased))
 
     const score = (candidate: Candidate, kind: 'exact' | 'base' | 'prefix'): number => {
       let value = kind === 'exact' ? 100 : kind === 'base' ? 80 : 55
@@ -195,6 +206,8 @@ export class Pricing {
     outputTokens: number
     cacheReadTokens: number
     cacheWriteTokens: number
+    /** cacheWriteTokens 中属于 1h TTL 的子集；剩余部分按 5m 写价计。 */
+    cacheWrite1hTokens?: number
   }): { usdMicros: number; estimated: boolean; missingPrice: boolean; matchKey?: string } {
     const match = this.lookup(usage.model, usage.providerId)
     if (!match) {
@@ -205,11 +218,14 @@ export class Pricing {
     const output = Math.max(0, usage.outputTokens)
     const cacheRead = Math.max(0, usage.cacheReadTokens)
     const cacheWrite = Math.max(0, usage.cacheWriteTokens)
+    const write1h = Math.min(cacheWrite, Math.max(0, usage.cacheWrite1hTokens ?? 0))
+    const write5m = cacheWrite - write1h
 
     let inputPerM = price.inputPerM
     let outputPerM = price.outputPerM
     let cacheReadPerM = price.cacheReadPerM
     let cacheWritePerM = price.cacheWritePerM
+    let cacheWrite1hPerM = price.cacheWrite1hPerM
     const tier = [...(price.tiers ?? [])]
       .filter((item) => input >= item.aboveTokens)
       .sort((a, b) => b.aboveTokens - a.aboveTokens)[0]
@@ -218,12 +234,15 @@ export class Pricing {
       outputPerM = tier.outputPerM ?? outputPerM
       cacheReadPerM = tier.cacheReadPerM ?? cacheReadPerM
       cacheWritePerM = tier.cacheWritePerM ?? cacheWritePerM
+      cacheWrite1hPerM = tier.cacheWrite1hPerM ?? cacheWrite1hPerM
     }
     const readRate = cacheReadPerM ?? inputPerM * 0.1
     const writeRate = cacheWritePerM ?? inputPerM * 1.25
+    // Anthropic 5m 写价 = 输入 1.25x、1h 写价 = 输入 2x，故 1h = 5m × 1.6。
+    const write1hRate = cacheWrite1hPerM ?? writeRate * 1.6
 
     const usd =
-      (input * inputPerM + output * outputPerM + cacheRead * readRate + cacheWrite * writeRate) / 1_000_000
+      (input * inputPerM + output * outputPerM + cacheRead * readRate + write5m * writeRate + write1h * write1hRate) / 1_000_000
     return {
       usdMicros: Math.round(usd * 1_000_000),
       estimated: !match.overridden && match.confidence !== 'exact',

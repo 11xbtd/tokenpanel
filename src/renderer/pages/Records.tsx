@@ -6,6 +6,7 @@ import { useApp } from '../lib/app-context'
 import { Badge, EmptyState, Segmented, Spinner } from '../components/Common'
 import { useToast } from '../components/Toast'
 import { formatDateTime, formatDuration, formatMoney, formatSpeed, formatTokens, ATTRIBUTION_LABELS, SOURCE_LABELS } from '../lib/format'
+import { USAGE_PROVENANCE_LABEL, usageProvenance } from '../../core/util/model'
 
 const PAGE_SIZE = 50
 
@@ -201,7 +202,10 @@ export function RecordsPage() {
                       <td className="max-w-[140px] truncate" title={accountLabel}>
                         {accountLabel}
                       </td>
-                      <td className="max-w-[220px] truncate" title={record.model}>{record.model}</td>
+                      <td className="max-w-[220px] truncate" title={record.project ? `${record.model} · 项目：${record.project}` : record.model}>
+                        {record.model}
+                        {record.project ? <div className="mt-0.5 truncate text-[10px] faint">{record.project}</div> : null}
+                      </td>
                       <td className="text-right num">{formatTokens(record.inputTokens)}</td>
                       <td className="text-right num">{formatTokens(record.outputTokens)}</td>
                       <td className="text-right num">{formatTokens(record.cacheReadTokens)}</td>
@@ -262,6 +266,7 @@ export function RecordsPage() {
                         <Badge tone={record.source === 'relay-log' || record.source === 'admin-api' || record.source === 'local-log' ? 'accent' : 'default'}>
                           {SOURCE_LABELS[record.source] ?? record.source}
                         </Badge>
+                        <div className="mt-0.5 text-[10px] faint">{USAGE_PROVENANCE_LABEL[usageProvenance(record)]}</div>
                         {record.source === 'local-log' && typeof record.meta?.source === 'string' ? (
                           <div className="mt-0.5 text-[10px] faint">
                             {ATTRIBUTION_LABELS[record.meta.source] ?? record.meta.source}

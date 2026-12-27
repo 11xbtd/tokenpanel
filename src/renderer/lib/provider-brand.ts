@@ -19,10 +19,12 @@ const PALETTES = {
   volcengine: ['#006eff', '#86adff'],
   baidu: ['#2464f5', '#91a6ff'],
   tencent: ['#0055e9', '#83b5ff'],
+  workbuddy: ['#0d9f7c', '#34d8b2'],
   sensenova: ['#5b2ad8', '#af91f5'],
   together: ['#ef2cc1', '#fa8cde'],
   fireworks: ['#5019c5', '#af8aef'],
   mistral: ['#ff8205', '#ffb15f'],
+  github: ['#24292f', '#d1d9e0'],
 } satisfies Record<string, [string, string]>
 
 const PROVIDER_PALETTES: Record<string, keyof typeof PALETTES> = {
@@ -48,12 +50,14 @@ const PROVIDER_PALETTES: Record<string, keyof typeof PALETTES> = {
   newapi: 'newapi',
   'opencode-go': 'neutral',
   'opencode-balance': 'neutral',
+  'copilot-plan': 'github',
   gemini: 'gemini',
   groq: 'groq',
   'aliyun-bailian': 'aliyun',
   'volcengine-ark': 'volcengine',
   'baidu-qianfan': 'baidu',
   'tencent-hunyuan': 'tencent',
+  workbuddy: 'workbuddy',
   sensenova: 'sensenova',
   together: 'together',
   fireworks: 'fireworks',

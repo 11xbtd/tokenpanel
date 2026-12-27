@@ -36,7 +36,7 @@ const CYCLE_START = Date.UTC(2026, 9, 22)
 const NOW = CYCLE_START + 3 * DAY_MS
 const RESET = CYCLE_START + 7 * DAY_MS
 
-const record = (ts: number, model: string, input: number): UsageRecord => ({
+const record = (ts: number, model: string, input: number, extra: Partial<UsageRecord> = {}): UsageRecord => ({
   id: `${ts}-${model}`,
   accountId: 'acc',
   providerId: 'claude-plan',
@@ -52,6 +52,7 @@ const record = (ts: number, model: string, input: number): UsageRecord => ({
   source: 'local-log',
   externalId: `${ts}-${model}`,
   billingMode: 'plan',
+  ...extra,
 })
 
 const snapshot = (at: number, pct: number): QuotaSnapshot => ({
@@ -74,7 +75,7 @@ describe('周额度反推', () => {
     measuredAt = NOW,
   ) => estimateWeeklyQuota(window, records, history, measuredAt, NOW)
 
-  it('按相邻快照增量取最大折算值，外部用量只拉低单段结果', () => {
+  it('取最新的、至少涨 2 个点的区间', () => {
     const t1 = CYCLE_START + DAY_MS
     const t2 = CYCLE_START + 2 * DAY_MS
     const result = estimate(
@@ -90,14 +91,53 @@ describe('周额度反推', () => {
       windowKey: 'week',
       usedPct: 50,
       usedTokens: 35_000_000,
-      estimatedTotalTokens: 100_000_000,
-      observedFrom: CYCLE_START,
-      observedTo: t1,
-      observedTokens: 20_000_000,
-      observedPct: 20,
+      observedFrom: t2,
+      observedTo: NOW,
+      observedTokens: 5_000_000,
+      observedPct: 10,
+      observedCacheShare: 0,
+      estimatedTotalTokens: 50_000_000,
       externalUsageDetected: false,
       cycleStart: CYCLE_START,
       resetsAt: RESET,
+    })
+  })
+
+  it('选中区间的缓存读取占比会一起展示', () => {
+    const t1 = CYCLE_START + DAY_MS
+    const result = estimate(
+      w('week', '每周', { usedPct: 30, resetsAt: RESET }),
+      [record(NOW - 1, 'kimi-k2', 20_000_000, { cacheReadTokens: 80_000_000 })],
+      [snapshot(t1, 20), snapshot(NOW, 30)],
+    )
+    expect(result).toMatchObject({
+      observedFrom: t1,
+      observedTo: NOW,
+      observedTokens: 100_000_000,
+      observedPct: 10,
+      observedCacheShare: 80,
+      estimatedTotalTokens: 1_000_000_000,
+    })
+  })
+
+  it('1 个点的区间不参与，取最新的至少涨 2 个点的区间', () => {
+    const t1 = CYCLE_START + DAY_MS
+    const t2 = CYCLE_START + 2 * DAY_MS
+    const result = estimate(
+      w('week', '每周', { usedPct: 26, resetsAt: RESET }),
+      [
+        record(t2 - 1, 'kimi-k2', 1_000_000, { cacheReadTokens: 9_000_000 }),
+        record(NOW - 1, 'kimi-k2', 90_000_000, { cacheReadTokens: 10_000_000 }),
+      ],
+      [snapshot(t1, 20), snapshot(t2, 21), snapshot(NOW, 26)],
+    )
+    expect(result).toMatchObject({
+      observedFrom: t2,
+      observedTo: NOW,
+      observedTokens: 100_000_000,
+      observedPct: 5,
+      observedCacheShare: 10,
+      estimatedTotalTokens: 2_000_000_000,
     })
   })
 
@@ -110,31 +150,12 @@ describe('周额度反推', () => {
       [snapshot(t1, 10), snapshot(t2, 20), snapshot(NOW, 30)],
     )
     expect(result).toMatchObject({
-      usedTokens: 10_000_000,
-      estimatedTotalTokens: 100_000_000,
       observedFrom: t2,
       observedTo: NOW,
+      observedTokens: 10_000_000,
       observedPct: 10,
+      estimatedTotalTokens: 100_000_000,
       externalUsageDetected: true,
-    })
-  })
-
-  it('只有当前快照时，按周期起点到快照的累计值给下限', () => {
-    expect(estimate(
-      w('week', '每周', { usedPct: 25, resetsAt: RESET }),
-      [
-        record(CYCLE_START + DAY_MS, 'kimi-k2', 2_000_000),
-        record(CYCLE_START - 1, 'kimi-k2', 9_000_000),
-        record(NOW + 1, 'kimi-k2', 9_000_000),
-      ],
-    )).toMatchObject({
-      usedPct: 25,
-      usedTokens: 2_000_000,
-      estimatedTotalTokens: 8_000_000,
-      observedFrom: CYCLE_START,
-      observedTo: NOW,
-      observedTokens: 2_000_000,
-      observedPct: 25,
     })
   })
 
@@ -150,13 +171,73 @@ describe('周额度反推', () => {
     )).toMatchObject({ modelHint: 'MiniMax-M2.1', usedTokens: 1_000_000, estimatedTotalTokens: 10_000_000 })
   })
 
-  it('非周窗口、已重置、百分比为零或没有本机记录时不给估算', () => {
+  it('短窗口、已重置、百分比为零或没有本机记录时不给估算', () => {
     const records = [record(NOW - DAY_MS, 'm', 1_000_000)]
     expect(estimate(w('5h', '5 小时', { usedPct: 50, resetsAt: NOW + 3_600_000 }), records)).toBeUndefined()
     expect(estimate(w('week', '每周', { usedPct: 50 }), records)).toBeUndefined()
     expect(estimate(w('week', '每周', { usedPct: 50, resetsAt: NOW - 1 }), records)).toBeUndefined()
     expect(estimate(w('week', '每周', { usedPct: 0, resetsAt: RESET }), records)).toBeUndefined()
     expect(estimate(w('week', '每周', { usedPct: 50, resetsAt: RESET }), [])).toBeUndefined()
+  })
+
+  it('月窗口支持总量反推，并把每次不足 2% 的相邻小涨幅合并成连续区间', () => {
+    const monthReset = CYCLE_START + 30 * DAY_MS
+    const monthSnap = (at: number, pct: number): QuotaSnapshot => ({
+      ...snapshot(at, pct),
+      windows: [w('monthly', '每月（共享）', { usedPct: pct, resetsAt: monthReset })],
+    })
+    const t1 = CYCLE_START + DAY_MS
+    const t2 = CYCLE_START + 2 * DAY_MS
+    const result = estimate(
+      w('monthly', '每月（共享）', { usedPct: 72, resetsAt: monthReset }),
+      [
+        record(t2 - 1, 'k3', 5_000_000),
+        record(NOW - 3_600_000, 'k3', 10_000_000),
+        record(NOW - 1_800_000, 'k3', 20_000_000),
+      ],
+      [monthSnap(t1, 50), monthSnap(t2, 69.2), monthSnap(NOW - 2 * 3_600_000, 71.1), monthSnap(NOW - 3_600_000, 71.6)],
+    )
+    // 相邻区间最大只涨 0.5 个点；往前累计到涨幅 ≥2% 时选中 t2（69.2%）到当前（72%）这一段。
+    expect(result).toMatchObject({
+      windowKey: 'monthly',
+      quotaLabel: '月额度',
+      observedFrom: t2,
+      observedPct: 2.8,
+      estimatedTotalTokens: Math.round((30_000_000 * 100) / 2.8),
+    })
+  })
+
+  it('厂商直接给出 token 绝对总量时不做反推', () => {
+    expect(estimate(
+      w('week', '每周', { usedPct: 50, total: 100_000_000, unit: 'tokens', resetsAt: RESET }),
+      [record(NOW - 1000, 'm', 10_000_000)],
+      [snapshot(CYCLE_START + DAY_MS, 20)],
+    )).toBeUndefined()
+  })
+
+  it('本机日志解释不了大部分已用额度时给出偏低的 localCoveragePct', () => {
+    const t1 = CYCLE_START + DAY_MS
+    const result = estimate(
+      w('week', '每周', { usedPct: 63, resetsAt: RESET }),
+      [record(NOW - 1000, 'k3', 3_000_000)],
+      [snapshot(t1, 60)],
+    )
+    expect(result).toMatchObject({ estimatedTotalTokens: 100_000_000 })
+    expect(result!.localCoveragePct).toBeLessThan(10)
+  })
+
+  it('整段涨幅不足 2% 时放宽到 0.5% 区间兜底', () => {
+    const t1 = CYCLE_START + DAY_MS
+    const result = estimate(
+      w('week', '每周', { usedPct: 21.2, resetsAt: RESET }),
+      [record(NOW - 1_000, 'k3', 6_000_000)],
+      [snapshot(t1, 20), snapshot(NOW - 2_000, 20.8)],
+    )
+    expect(result).toMatchObject({
+      observedFrom: t1,
+      observedPct: 1.2,
+      estimatedTotalTokens: 500_000_000,
+    })
   })
 
   it('总览把估算挂到账户上，供卡片和时间轴使用', () => {
@@ -188,7 +269,13 @@ describe('周额度反推', () => {
       now: NOW,
     })
     expect(overview.accounts[0].weeklyQuotaEstimates).toMatchObject([
-      { windowKey: 'week', usedTokens: 30_000_000, estimatedTotalTokens: 100_000_000 },
+      {
+        windowKey: 'week',
+        usedTokens: 30_000_000,
+        observedTokens: 10_000_000,
+        observedPct: 30,
+        estimatedTotalTokens: 33_333_333,
+      },
     ])
   })
 })
