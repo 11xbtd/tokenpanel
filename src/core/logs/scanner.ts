@@ -226,7 +226,7 @@ export async function scanLocalLogs(input: {
       if (hasParserUpgrade) adapter.reset?.()
       const parsedStaging: LogStagingRecord[] = []
       for (const file of files) {
-        const maxBytes = (adapter as { maxFileBytes?: number }).maxFileBytes ?? MAX_LOG_FILE_BYTES
+        const maxBytes = adapter.maxFileBytes ?? MAX_LOG_FILE_BYTES
         if (file.size > maxBytes) {
           result.errors.push(`${path.basename(file.path)} 超过 ${Math.round(maxBytes / 1024 / 1024)}MB，已跳过`)
           if (previousSourceCache[file.path]) nextSourceCache[file.path] = previousSourceCache[file.path]

@@ -8,7 +8,7 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/api': 'http://127.0.0.1:5188',
+      '/api': `http://127.0.0.1:${process.env.TOKENPANEL_API_PORT ?? 5188}`,
     },
   },
   build: {

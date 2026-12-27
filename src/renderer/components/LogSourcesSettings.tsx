@@ -271,7 +271,6 @@ export function LogSourcesSettings({
         Kimi Code、新版 Codex 等日志明确提供首字耗时时会展示；缺失时显示 —。Codex 回合均速包含思考与工具等待，会标注为估算。
         归属规则顺序：模型匹配绑定（可叠加厂商/baseUrl 条件，按列表顺序优先）→ 仅厂商/baseUrl 绑定 → 日志自带厂商线索（baseUrl / provider_id）→ 模型名自动规则（同预设多账户时优先匹配账户 baseUrl）→ 无匹配条件的默认绑定。
         都匹配不上就不入库：宁可不统计，也不把别家的调用算进某个套餐。
-        Qoder 的 dfmodel/qfmodel 是客户端内部 key、不带厂商信息（同一个 key 也可能是你自配的 MiniMax），想固定归到某个套餐就写一条模型匹配，例如 <code>dfmodel|qfmodel</code>。
         更改归属后只清游标重扫并基于暂存层重新归属，不会删掉源文件已清理的历史记录。
       </div>
     </div>

@@ -67,7 +67,7 @@ import { toCsv } from '../util/csv'
 import { NewsService } from '../news/service'
 import { suggestedNewsTopics } from '../news/catalog'
 import type { NewsPreferencesInput, NewsStream } from '../news/types'
-import type { NewsFetch } from '../news/transport'
+import type { NewsArticleFetch, NewsFetch } from '../news/transport'
 import { RankingsService, type RankingsFetch } from '../rankings/service'
 import { defaultRankingsApiKey } from '../rankings/config'
 import type { RankingsSettingsInput } from '../rankings/types'
@@ -81,6 +81,7 @@ export interface AppOptions {
   enableLocalLogs?: boolean
   startupTrace?: (stage: string, detail?: unknown) => void
   newsFetchImpl?: NewsFetch
+  newsArticleFetchImpl?: NewsArticleFetch
   rankingsFetchImpl?: RankingsFetch
   rankingsSharedApiKey?: string
 }
@@ -117,7 +118,8 @@ export class TokenPanelApp {
     private readonly pricing: Pricing,
     private readonly options: AppOptions,
   ) {
-    this.fetchImpl = options.fetchImpl ?? fetch
+    // 包一层箭头函数，避免把 window.fetch 脱离 window 存起来后在 uTools 里调用报 Illegal invocation。
+    this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init))
   }
 
   static async create(options: AppOptions): Promise<TokenPanelApp> {
@@ -167,11 +169,15 @@ export class TokenPanelApp {
   }
 
   private getNewsService(): NewsService {
-    return this.news ??= new NewsService(this.store.dataDir, this.options.newsFetchImpl)
+    return this.news ??= new NewsService(this.store.dataDir, this.options.newsFetchImpl, Date.now, this.options.newsArticleFetchImpl)
   }
 
   getNews(force = false, stream: NewsStream = 'official', cachedOnly = false) {
     return this.getNewsService().get(suggestedNewsTopics(this.store.listAccounts(), this.settings.logSources), force, stream, cachedOnly)
+  }
+
+  getNewsArticle(url: string) {
+    return this.getNewsService().article(url)
   }
 
   updateNewsPreferences(input: NewsPreferencesInput) {
@@ -695,6 +701,8 @@ export class TokenPanelApp {
           planLabel: publicAccount.options.manualPlan?.planLabel ?? '模型限额',
           extras: { interface: 'WorkBuddy 本地会话日志快照', localSnapshotAt: group.observedAt },
         })
+      } else if (ownBinding && wbGroups.length > 0) {
+        errors.push({ kind: 'plan', code: 'no-quota', message: '绑定的 WorkBuddy 账号暂无可用额度快照，请在「设置 → 日志源」检查归属绑定' })
       }
     }
 

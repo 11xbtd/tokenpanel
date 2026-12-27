@@ -54,14 +54,24 @@ function shortCountdown(at: number, now: number): string {
   return hours % 24 > 0 ? `${days} 天 ${hours % 24} 小时后` : `${days} 天后`
 }
 
-/** 刻度直接写真实时刻或日期，不再让用户把 +6h 换算成几点。 */
+/** 已过期时长的自然语言描述，不含「前/后」，如「19 小时 12 分」。 */
+function shortElapsed(at: number, now: number): string {
+  const minutes = Math.floor((now - at) / 60_000)
+  if (minutes < 1) return '不到 1 分钟'
+  if (minutes < 60) return `${minutes} 分钟`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return minutes % 60 > 0 ? `${hours} 小时 ${minutes % 60} 分` : `${hours} 小时`
+  const days = Math.floor(hours / 24)
+  return hours % 24 > 0 ? `${days} 天 ${hours % 24} 小时` : `${days} 天`
+}
+
+/** 刻度直接写真实时刻或日期，跨天时标出「次日」，避免首尾同钟点被误读成刻度重复。 */
 function rulerLabels(range: Range, horizon: number, now: number): string[] {
   return TICKS.map((tick, index) => {
     const at = now + tick * horizon
     if (index === 0) return '现在'
     const date = new Date(at)
-    if (range === 'day') return clockOnly(at)
-    if (range === 'week') return `${date.getMonth() + 1}/${date.getDate()}`
+    if (range === 'day') return dateKey(at) === dateKey(now) ? clockOnly(at) : `次日 ${clockOnly(at)}`
     return `${date.getMonth() + 1}/${date.getDate()}`
   })
 }
@@ -82,8 +92,13 @@ export function QuotaTimeline({ accounts, refreshingId, refreshing, onRefresh, o
   const [showGated, setShowGated] = useState(false)
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 60_000)
-    return () => window.clearInterval(timer)
+    const tick = () => setNow(Date.now())
+    const timer = window.setInterval(tick, 60_000)
+    document.addEventListener('visibilitychange', tick)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', tick)
+    }
   }, [])
 
   const staleAfter = Math.max(30 * 60_000, bootstrap.settings.refreshTtlMin * 2 * 60_000)
@@ -114,9 +129,11 @@ export function QuotaTimeline({ accounts, refreshingId, refreshing, onRefresh, o
   const hiddenInRange = allWithin.length - within.length
   const later = known.length - within.length
   const pending = within.filter(entry => entry.reset <= now)
+  const pendingStale = pending.some(entry => entry.stale)
   const upcoming = within.filter(entry => entry.reset > now)
   const visible = expanded ? within : within.slice(0, VISIBLE_ROWS)
-  const next = known.find(entry => entry.reset > now)
+  const next = knownAll.find(entry => entry.reset > now)
+  const hiddenGated = knownAll.filter(entry => entry.gate).length
   // 真正“恢复可用”的时刻：被大窗口耗尽阻塞的套餐，取最晚解除阻塞的时间，而不是小窗口的重置时间。
   const blockedAccounts = accounts
     .filter((account) => account.enabled && account.decision?.usableNow === false)
@@ -132,7 +149,7 @@ export function QuotaTimeline({ accounts, refreshingId, refreshing, onRefresh, o
   const risks = upcoming.filter(entry => entry.forecast && entry.forecast.depletesAt < entry.reset)
   const hasShortfallVisible = visible.some(entry => entry.forecast && entry.reset && entry.forecast.depletesAt < entry.reset && !entry.stale && entry.remaining !== 0)
   const labels = rulerLabels(range, horizon, now)
-  const hasMore = within.length > VISIBLE_ROWS || later > 0 || unknown.length > 0 || hiddenInRange > 0 || (showGated && knownAll.some((entry) => entry.gate))
+  const hasMore = within.length > VISIBLE_ROWS || later > 0 || unknown.length > 0 || hiddenGated > 0
 
   return (
     <section className="card quota-timeline overflow-hidden" aria-label="额度时间轴">
@@ -144,7 +161,11 @@ export function QuotaTimeline({ accounts, refreshingId, refreshing, onRefresh, o
               <>
                 <span className="font-medium text-[var(--text-muted)]">恢复可用：</span>
                 {soonestResume.account.label}
-                {soonestResume.resumeAt ? ` · ${shortCountdown(soonestResume.resumeAt, now)}（${clockLabel(soonestResume.resumeAt, now)}）` : ' · 恢复时间待确认'}
+                {soonestResume.resumeAt
+                  ? soonestResume.resumeAt > now
+                    ? ` · ${shortCountdown(soonestResume.resumeAt, now)}（${clockLabel(soonestResume.resumeAt, now)}）`
+                    : ` · 已过期 ${shortElapsed(soonestResume.resumeAt, now)}（${clockLabel(soonestResume.resumeAt, now)}）`
+                  : ' · 恢复时间待确认'}
                 {soonestResume.label ? ` · 卡在 ${soonestResume.label}` : ''}
                 {blockedAccounts.length > 1 ? ` · 共 ${blockedAccounts.length} 个套餐待恢复` : ''}
               </>
@@ -241,7 +262,7 @@ export function QuotaTimeline({ accounts, refreshingId, refreshing, onRefresh, o
                           {gate ? (
                             <span className="mt-0.5 block text-[11px]" style={{ color: 'var(--warn)' }} title={gateText}>重置后仍受限</span>
                           ) : (
-                            <span className="mt-0.5 block text-[11px] faint">{expired ? `原定 ${shortCountdown(reset, now)}` : shortCountdown(reset, now)}</span>
+                            <span className="mt-0.5 block text-[11px] faint">{expired ? `已过期 ${shortElapsed(reset, now)}` : shortCountdown(reset, now)}</span>
                           )}
                         </span>
                         <ChevronDown size={13} className={`quota-row-chevron ${open ? 'rotate-180' : ''}`} />
@@ -281,8 +302,9 @@ export function QuotaTimeline({ accounts, refreshingId, refreshing, onRefresh, o
           <div className="quota-timeline-empty">
             {next ? (
               <>
-                <span>{range === 'day' ? '未来 24 小时内' : `${range === 'week' ? '7 天内' : '所选范围内'}`}没有会实际恢复可用额度的重置。最近的 {next.account.label}（{next.window.label}）将在 {clockLabel(next.reset!, now)} 重置（{shortCountdown(next.reset!, now)}）。</span>
-                <button type="button" className="inline-link ml-2" onClick={() => { setRange(range === 'day' ? 'week' : 'all'); setExpanded(false) }}>切换查看</button>
+                <span>{range === 'day' ? '未来 24 小时内' : `${range === 'week' ? '7 天内' : '所选范围内'}`}没有会实际恢复可用额度的重置。最近的 {next.account.label}（{next.window.label}）将在 {clockLabel(next.reset!, now)} 重置（{shortCountdown(next.reset!, now)}）{next.gate ? '，但重置后仍受大窗口限制' : ''}。</span>
+                {range !== 'all' ? <button type="button" className="inline-link ml-2" onClick={() => { setRange(range === 'day' ? 'week' : 'all'); setExpanded(false) }}>切换查看</button> : null}
+                {hiddenGated > 0 && !showGated ? <button type="button" className="inline-link ml-2" onClick={() => { setShowGated(true); setExpanded(true) }}>显示这些窗口</button> : null}
               </>
             ) : (
               '当前没有已排期的窗口重置。'
@@ -292,7 +314,7 @@ export function QuotaTimeline({ accounts, refreshingId, refreshing, onRefresh, o
 
         <div className="quota-timeline-footer">
           <span className="quota-timeline-footer-left">
-            {pending.length > 0 ? <span style={{ color: 'var(--warn)' }}>{pending.length} 个窗口重置时间已过，点刷新获取新周期</span> : null}
+            {pending.length > 0 ? <span style={{ color: 'var(--warn)' }}>{pending.length} 个窗口重置时间已过，点刷新获取新周期{pendingStale ? '；若刷新后仍无新周期，请检查日志源归属绑定' : ''}</span> : null}
             {hasShortfallVisible ? (
               <span className="quota-timeline-legend">
                 <span><i className="quota-legend-depletion" />提前耗尽</span>
@@ -305,7 +327,7 @@ export function QuotaTimeline({ accounts, refreshingId, refreshing, onRefresh, o
           </span>
           {hasMore ? (
             <div className="flex flex-wrap items-center gap-3">
-              {hiddenInRange > 0 || (showGated && knownAll.some((entry) => entry.gate)) ? (
+              {hiddenGated > 0 ? (
                 <button type="button" className="inline-link" onClick={() => { setShowGated(!showGated); setExpanded(true) }}>{showGated ? '收起受限小窗口' : '显示这些窗口'}</button>
               ) : null}
               {within.length > VISIBLE_ROWS ? <button type="button" className="inline-link" onClick={() => setExpanded(!expanded)}>{expanded ? '收起' : `展开其余 ${within.length - VISIBLE_ROWS} 个`}</button> : null}

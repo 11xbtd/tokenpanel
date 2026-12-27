@@ -9,7 +9,6 @@ import { createKimiCodeAdapter } from './adapters/kimiCode'
 import { createKimiWorkAdapter } from './adapters/kimiWork'
 import { createOpenCodeAdapter } from './adapters/opencode'
 import { createWorkBuddyAdapter } from './adapters/workbuddy'
-import { createQoderAdapter } from './adapters/qoder'
 import { createQwenAdapter } from './adapters/qwen'
 import { createZcodeAdapter } from './adapters/zcode'
 
@@ -25,7 +24,6 @@ export function createLogAdapters(): LogSourceAdapter[] {
     createQwenAdapter(),
     createClineAdapter(),
     createOpenCodeAdapter(),
-    createQoderAdapter(),
     createZcodeAdapter(),
     createDshAdapter(),
   ]

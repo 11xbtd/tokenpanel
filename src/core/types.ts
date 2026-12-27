@@ -23,6 +23,8 @@ export interface ProviderPreset {
   baseUrl?: string
   baseUrlRequired?: boolean
   docsUrl?: string
+  /** 厂商控制台里创建 / 复制 Key 的页面，配置账户时一键跳转。 */
+  keyUrl?: string
   notes?: string
   quotaPerUnit?: number
   /** 没有公开额度接口、只能靠本机日志统计的订阅预设：token 归套餐侧，不按按量金额估算。 */
@@ -524,13 +526,13 @@ export interface AccountSummary {
   quotaForecasts?: QuotaDepletionForecast[]
   /** 周窗口的额度总量估算；缺少百分比、重置时间或本机日志时缺省。 */
   weeklyQuotaEstimates?: WeeklyQuotaEstimate[]
-  /** 套餐到期/续费日（毫秒时间戳）。 */
-  planExpiresAt?: number
   /** 套餐配额快照的数据来源与新鲜度。 */
   quotaProvenance?: QuotaProvenance
   quotaStale?: boolean
   decision?: AccountQuotaDecision
   planLabel?: string
+  /** 套餐到期日：优先取接口返回的订阅结束时间，回退手动登记。 */
+  planExpiresAt?: number
   todayUsd: number
   monthUsd: number
   /** 本月里厂商实际计费的部分；估算出来的金额不在界面上展示，只入库。 */
